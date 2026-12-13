@@ -1,0 +1,19 @@
+package {
+    name = "kboot_mesh"
+    version = "0.6.0"
+    license = "MIT"
+    description = "KBoot Microservices Mesh: lease-fenced ServiceRegistry & Round-Robin discovery, CircuitBreaker, typed JSON RPC client with Trace/Idempotency-Key failover, Idempotency store, and Outbox-to-Webhook relay + Idempotent Inbox."
+    edition = "2026"
+}
+toolchain { version = ">=0.4.0" }
+dependencies {
+    kboot_ddd = { path = "../kboot-ddd" }
+    kboot_config = { path = "../kboot-config" }
+    kboot_auth = { path = "../kboot-auth" }
+    kboot_validation = { path = "../kboot-validation" }
+    kboot_http = { path = "../kboot-http" }
+    kboot_orm = { path = "../kboot-orm" }
+}
+dev_dependencies {}
+build { entry = "kboot_mesh.k" output = "build" }
+test { directory = "tests" }
