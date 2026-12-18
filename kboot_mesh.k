@@ -11,6 +11,7 @@
 namespace kboot_mesh;
 
 import std;
+import ffi;
 import json;
 import kboot_ddd;
 import kboot_config;
@@ -38,8 +39,8 @@ fn init_mesh_tables(db: const kboot_orm::Db&) -> kboot_ddd::DomainError {
             host TEXT NOT NULL,
             port INTEGER NOT NULL,
             status TEXT NOT NULL DEFAULT 'up',
-            lease_expires_at_ms INTEGER NOT NULL,
-            last_heartbeat_ms INTEGER NOT NULL,
+            lease_expires_at_ms BIGINT NOT NULL,
+            last_heartbeat_ms BIGINT NOT NULL,
             meta_json TEXT NOT NULL DEFAULT '{}',
             PRIMARY KEY (service_name, instance_id)
         );
@@ -52,8 +53,10 @@ fn init_mesh_tables(db: const kboot_orm::Db&) -> kboot_ddd::DomainError {
             status TEXT NOT NULL DEFAULT 'in_progress',
             http_status INTEGER NOT NULL DEFAULT 0,
             response_body TEXT NOT NULL DEFAULT '',
-            created_at_ms INTEGER NOT NULL,
-            completed_at_ms INTEGER NOT NULL DEFAULT 0
+            created_at_ms BIGINT NOT NULL,
+            completed_at_ms BIGINT NOT NULL DEFAULT 0,
+            lease_expires_at_ms BIGINT NOT NULL DEFAULT 0,
+            lease_epoch BIGINT NOT NULL DEFAULT 1
         );
 
         CREATE TABLE IF NOT EXISTS _kboot_inbox (
@@ -61,7 +64,7 @@ fn init_mesh_tables(db: const kboot_orm::Db&) -> kboot_ddd::DomainError {
             event_type TEXT NOT NULL,
             source_service TEXT NOT NULL DEFAULT '',
             payload_json TEXT NOT NULL DEFAULT '{}',
-            received_at_ms INTEGER NOT NULL
+            received_at_ms BIGINT NOT NULL
         );
         """);
 }
@@ -79,9 +82,32 @@ struct ServiceInstance {
     lease_expires_at_ms: i64 = 0,
 }
 
+fn mesh_has_crlf_or_nul(s: const u8[:]) -> bool {
+    for c in s {
+        if c < 32 || c == 127 { return true; }
+    }
+    return false;
+}
+
+fn mesh_is_valid_host(host: const u8[:]) -> bool {
+    if host.len == 0 || host.len > 127 { return false; }
+    for c in host {
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                 (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_';
+        if !ok { return false; }
+    }
+    return true;
+}
+
 fn service_register(db: const kboot_orm::Db&, service_name: const u8[:], instance_id: const u8[:],
                     host: const u8[:], port: i32, ttl_ms: i64, now_ms: i64) -> kboot_ddd::DomainError {
-    let exp = now_ms + (if ttl_ms > 0 { ttl_ms } else { 15000 });
+    if !mesh_is_valid_host(host) {
+        return kboot_ddd::err_validation("host", "invalid service host");
+    }
+    if port <= 0 || port > 65535 {
+        return kboot_ddd::err_validation("port", "service port must be 1..65535");
+    }
+    let exp = kboot_orm::orm_sat_exp_ms(now_ms, if ttl_ms > 0 { ttl_ms } else { 15000 });
     let stmt, err = kboot_orm::db_prepare(db, """
         INSERT INTO _kboot_service_instances
             (service_name, instance_id, host, port, status, lease_expires_at_ms, last_heartbeat_ms)
@@ -101,25 +127,28 @@ fn service_register(db: const kboot_orm::Db&, service_name: const u8[:], instanc
     let _ = kboot_orm::sqlite_bind_int(stmt, 4, port);
     let _ = kboot_orm::sqlite_bind_int(stmt, 5, exp);
     let _ = kboot_orm::sqlite_bind_int(stmt, 6, now_ms);
-    let _ = kboot_orm::sqlite_step(stmt);
+    if kboot_orm::sqlite_step(stmt) != kboot_orm::SQLITE_DONE {
+        return kboot_ddd::err_infra("service_register_failed", "failed registering service instance");
+    }
     return kboot_ddd::ok_err();
 }
 
 fn service_heartbeat(db: const kboot_orm::Db&, service_name: const u8[:], instance_id: const u8[:],
                      ttl_ms: i64, now_ms: i64) -> bool {
-    let exp = now_ms + (if ttl_ms > 0 { ttl_ms } else { 15000 });
+    let exp = kboot_orm::orm_sat_exp_ms(now_ms, if ttl_ms > 0 { ttl_ms } else { 15000 });
     let stmt, err = kboot_orm::db_prepare(db, """
         UPDATE _kboot_service_instances
-        SET status = 'up', lease_expires_at_ms = ?, last_heartbeat_ms = ?
-        WHERE service_name = ? AND instance_id = ?
+        SET lease_expires_at_ms = ?, last_heartbeat_ms = ?
+        WHERE service_name = ? AND instance_id = ? AND status = 'up'
         """);
     if kboot_ddd::is_err(err) { return false; }
     let _ = kboot_orm::sqlite_bind_int(stmt, 1, exp);
     let _ = kboot_orm::sqlite_bind_int(stmt, 2, now_ms);
     let _ = kboot_orm::sqlite_bind_text(stmt, 3, service_name);
     let _ = kboot_orm::sqlite_bind_text(stmt, 4, instance_id);
-    let _ = kboot_orm::sqlite_step(stmt);
+    let rc = kboot_orm::sqlite_step(stmt);
     kboot_orm::sqlite_finalize(stmt);
+    if rc != kboot_orm::SQLITE_DONE { return false; }
     return kboot_orm::sqlite_changes(db.handle) > 0;
 }
 
@@ -129,8 +158,9 @@ fn service_deregister(db: const kboot_orm::Db&, service_name: const u8[:], insta
     if kboot_ddd::is_err(err) { return false; }
     let _ = kboot_orm::sqlite_bind_text(stmt, 1, service_name);
     let _ = kboot_orm::sqlite_bind_text(stmt, 2, instance_id);
-    let _ = kboot_orm::sqlite_step(stmt);
+    let rc = kboot_orm::sqlite_step(stmt);
     kboot_orm::sqlite_finalize(stmt);
+    if rc != kboot_orm::SQLITE_DONE { return false; }
     return kboot_orm::sqlite_changes(db.handle) > 0;
 }
 
@@ -170,7 +200,7 @@ fn service_pick_round_robin(db: const kboot_orm::Db&, service_name: const u8[:],
     var list: ServiceInstance[>..<] = [];
     let n = service_discover_healthy(db, service_name, now_ms, list);
     if n == 0 { return false; }
-    let idx = rr_cursor % n;
+    let idx = (rr_cursor & 0x7FFFFFFFFFFFFFFF) % n;
     rr_cursor += 1;
     inst_out = list[idx];
     return true;
@@ -195,64 +225,180 @@ struct CircuitBreaker {
     half_open_max_probes: i64 = 1,
     half_open_successes: i64 = 0,
     success_threshold: i64 = 2,
+    half_open_epoch: i64 = 0,
+    closed_epoch: i64 = 1,
 }
 
-fn cb_allow(cb: CircuitBreaker&, now_ms: i64) -> bool {
+var g_mesh_cb_lock_buf: u8[16] = [0; 16];
+
+fn mesh_cb_lock_ptr() -> u64 {
+    return (ffi::slice_ptr(g_mesh_cb_lock_buf[..]) + 7) & 0xFFFFFFFFFFFFFFF8;
+}
+
+fn mesh_cb_lock() {
+    let p = mesh_cb_lock_ptr();
+    while !ffi::atomic_cas_i64(p, 0, 1) {}
+}
+
+fn mesh_cb_unlock() {
+    ffi::atomic_store_i64(mesh_cb_lock_ptr(), 0);
+}
+
+fn cb_allow_token(cb: CircuitBreaker&, now_ms: i64, admitted_state_out: i32&, admitted_epoch_out: i64&) -> bool {
+    mesh_cb_lock();
     if cb.state == CB_CLOSED {
+        if cb.closed_epoch <= 0 { cb.closed_epoch = 1; }
+        admitted_state_out = CB_CLOSED;
+        admitted_epoch_out = cb.closed_epoch;
+        mesh_cb_unlock();
         return true;
     }
+    let max_p = if cb.half_open_max_probes > 0 { cb.half_open_max_probes } else { 1 };
     if cb.state == CB_OPEN {
         if now_ms >= cb.open_until_ms {
             cb.state = CB_HALF_OPEN;
+            cb.half_open_epoch += 1;
             cb.half_open_in_flight = 1;
             cb.half_open_successes = 0;
+            admitted_state_out = CB_HALF_OPEN;
+            admitted_epoch_out = cb.half_open_epoch;
+            mesh_cb_unlock();
             return true;
         }
+        mesh_cb_unlock();
         return false;
     }
     // CB_HALF_OPEN: strictly cap concurrent probe requests
-    if cb.half_open_in_flight < cb.half_open_max_probes {
+    if cb.half_open_in_flight < max_p {
         cb.half_open_in_flight += 1;
+        admitted_state_out = CB_HALF_OPEN;
+        admitted_epoch_out = cb.half_open_epoch;
+        mesh_cb_unlock();
         return true;
     }
+    mesh_cb_unlock();
     return false;
 }
 
-fn cb_record_success(cb: CircuitBreaker&) {
+fn cb_allow(cb: CircuitBreaker&, now_ms: i64) -> bool {
+    var st: i32 = 0;
+    var ep: i64 = 0;
+    return cb_allow_token(cb, now_ms, st, ep);
+}
+
+fn cb_record_success_impl(cb: CircuitBreaker&, fenced: bool, admitted_state: i32, admitted_epoch: i64) {
+    mesh_cb_lock();
     if cb.state == CB_CLOSED {
-        cb.failure_count = 0;
+        if cb.closed_epoch <= 0 { cb.closed_epoch = 1; }
+        if !fenced || (admitted_state == CB_CLOSED && (admitted_epoch == cb.closed_epoch || admitted_epoch == 0)) {
+            cb.failure_count = 0;
+        }
+        mesh_cb_unlock();
         return;
     }
     if cb.state == CB_HALF_OPEN {
+        if fenced && (admitted_state != CB_HALF_OPEN || admitted_epoch != cb.half_open_epoch) {
+            mesh_cb_unlock();
+            return;
+        }
+        let succ_thr = if cb.success_threshold > 0 { cb.success_threshold } else { 1 };
         if cb.half_open_in_flight > 0 { cb.half_open_in_flight -= 1; }
         cb.half_open_successes += 1;
-        if cb.half_open_successes >= cb.success_threshold {
+        if cb.half_open_successes >= succ_thr {
             cb.state = CB_CLOSED;
+            cb.closed_epoch += 1;
             cb.failure_count = 0;
             cb.half_open_in_flight = 0;
             cb.half_open_successes = 0;
             cb.open_until_ms = 0;
         }
     }
+    mesh_cb_unlock();
 }
 
-fn cb_record_failure(cb: CircuitBreaker&, now_ms: i64) {
+fn cb_record_success_token(cb: CircuitBreaker&, admitted_state: i32, admitted_epoch: i64) {
+    cb_record_success_impl(cb, true, admitted_state, admitted_epoch);
+}
+
+fn cb_record_success_epoch(cb: CircuitBreaker&, epoch: i64) {
+    if epoch > 0 {
+        cb_record_success_token(cb, CB_HALF_OPEN, epoch);
+        return;
+    }
+    cb_record_success_token(cb, CB_CLOSED, 0);
+}
+
+fn cb_record_success(cb: CircuitBreaker&) {
+    cb_record_success_impl(cb, false, 0, 0);
+}
+
+fn cb_record_failure_impl(cb: CircuitBreaker&, now_ms: i64, fenced: bool, admitted_state: i32, admitted_epoch: i64) {
+    mesh_cb_lock();
+    let fail_thr = if cb.failure_threshold > 0 { cb.failure_threshold } else { 1 };
+    let rst_ms = if cb.reset_timeout_ms >= 0 { cb.reset_timeout_ms } else { 0 };
+    let open_until = if rst_ms > 0 { kboot_orm::orm_sat_exp_ms(now_ms, rst_ms) } else { now_ms };
     if cb.state == CB_CLOSED {
-        cb.failure_count += 1;
-        if cb.failure_count >= cb.failure_threshold {
-            cb.state = CB_OPEN;
-            cb.open_until_ms = now_ms + cb.reset_timeout_ms;
-            cb.half_open_in_flight = 0;
-            cb.half_open_successes = 0;
+        if cb.closed_epoch <= 0 { cb.closed_epoch = 1; }
+        if !fenced || (admitted_state == CB_CLOSED && (admitted_epoch == cb.closed_epoch || admitted_epoch == 0)) {
+            cb.failure_count += 1;
+            if cb.failure_count >= fail_thr {
+                cb.state = CB_OPEN;
+                cb.open_until_ms = open_until;
+                cb.half_open_in_flight = 0;
+                cb.half_open_successes = 0;
+            }
         }
+        mesh_cb_unlock();
         return;
     }
     if cb.state == CB_HALF_OPEN {
+        if fenced && (admitted_state != CB_HALF_OPEN || admitted_epoch != cb.half_open_epoch) {
+            mesh_cb_unlock();
+            return;
+        }
         cb.state = CB_OPEN;
-        cb.open_until_ms = now_ms + cb.reset_timeout_ms;
+        cb.open_until_ms = open_until;
         cb.half_open_in_flight = 0;
         cb.half_open_successes = 0;
     }
+    mesh_cb_unlock();
+}
+
+fn cb_record_failure_token(cb: CircuitBreaker&, now_ms: i64, admitted_state: i32, admitted_epoch: i64) {
+    cb_record_failure_impl(cb, now_ms, true, admitted_state, admitted_epoch);
+}
+
+fn cb_record_failure_epoch(cb: CircuitBreaker&, now_ms: i64, epoch: i64) {
+    if epoch > 0 {
+        cb_record_failure_token(cb, now_ms, CB_HALF_OPEN, epoch);
+        return;
+    }
+    cb_record_failure_token(cb, now_ms, CB_CLOSED, 0);
+}
+
+fn cb_record_failure(cb: CircuitBreaker&, now_ms: i64) {
+    cb_record_failure_impl(cb, now_ms, false, 0, 0);
+}
+
+// Fluent UFCS & Functional Scoped Execution on `CircuitBreaker&`
+fn allow(cb: CircuitBreaker&, now_ms: i64) -> bool { return cb_allow(cb, now_ms); }
+fn record_success(cb: CircuitBreaker&) -> CircuitBreaker& { cb_record_success(cb); return cb; }
+fn record_failure(cb: CircuitBreaker&, now_ms: i64) -> CircuitBreaker& { cb_record_failure(cb, now_ms); return cb; }
+
+// Execute `Body()` protected by this CircuitBreaker with automatic fenced token accounting!
+fn call<Body>(cb: CircuitBreaker&, now_ms: i64) -> kboot_ddd::DomainError {
+    var st: i32 = 0;
+    var ep: i64 = 0;
+    if !cb_allow_token(cb, now_ms, st, ep) {
+        return kboot_ddd::err_infra("circuit_open", "upstream circuit breaker is open");
+    }
+    let err = Body();
+    if kboot_ddd::is_err(err) {
+        cb_record_failure_token(cb, now_ms, st, ep);
+        return err;
+    }
+    cb_record_success_token(cb, st, ep);
+    return err;
 }
 
 // ---------------------------------------------------------------------------
@@ -265,86 +411,215 @@ let IDEM_IN_PROGRESS: i32 = 0;   // another replica is currently executing this 
 let IDEM_ACQUIRED: i32 = 1;      // caller won atomic ownership and must execute + complete
 let IDEM_REPLAY: i32 = 2;        // already completed -> cached (http_status, response_body) returned
 
-// Atomically claim or replay an Idempotency-Key across concurrent OS processes.
-fn idempotency_begin(db: const kboot_orm::Db&, scope_key: const u8[:], request_hash: const u8[:],
-                     now_ms: i64, cached_status_out: i32&, cached_body_out: u8[>..]&) -> i32, kboot_ddd::DomainError {
+// Atomically claim or replay an Idempotency-Key across concurrent OS processes with crash-recovery lease TTL
+// and a monotonic `lease_epoch` fencing token (prevents stale slow-owner overwrite/abort after lease expiry).
+fn idempotency_begin_impl(db: const kboot_orm::Db&, scope_key: const u8[:], request_hash: const u8[:],
+                          now_ms: i64, lease_ttl_ms: i64, allow_reclaim: bool, lease_epoch_out: i64&,
+                          cached_status_out: i32&, cached_body_out: u8[>..]&) -> i32, kboot_ddd::DomainError {
+    lease_epoch_out = 0;
+    if now_ms < 0 {
+        return IDEM_IN_PROGRESS, kboot_ddd::err_validation("now_ms", "now_ms must be non-negative");
+    }
+    let ttl = if lease_ttl_ms > 0 { lease_ttl_ms } else { 60000 };
+    let lease_exp = if now_ms > kboot_ddd::I64_MAX_VAL - ttl { kboot_ddd::I64_MAX_VAL } else { now_ms + ttl };
     let eb = kboot_orm::db_begin(db);
     if kboot_ddd::is_err(eb) { return IDEM_IN_PROGRESS, eb; }
 
     let ins, ei = kboot_orm::db_prepare(db, """
         INSERT OR IGNORE INTO _kboot_idempotency
-            (scope_key, request_hash, status, http_status, response_body, created_at_ms, completed_at_ms)
-        VALUES (?, ?, 'in_progress', 0, '', ?, 0)
+            (scope_key, request_hash, status, http_status, response_body, created_at_ms, completed_at_ms, lease_expires_at_ms, lease_epoch)
+        VALUES (?, ?, 'in_progress', 0, '', ?, 0, ?, 1)
         """);
     if kboot_ddd::is_err(ei) { let _ = kboot_orm::db_rollback(db); return IDEM_IN_PROGRESS, ei; }
     let _ = kboot_orm::sqlite_bind_text(ins, 1, scope_key);
     let _ = kboot_orm::sqlite_bind_text(ins, 2, request_hash);
     let _ = kboot_orm::sqlite_bind_int(ins, 3, now_ms);
-    let _ = kboot_orm::sqlite_step(ins);
+    let _ = kboot_orm::sqlite_bind_int(ins, 4, lease_exp);
+    let rci = kboot_orm::sqlite_step(ins);
     kboot_orm::sqlite_finalize(ins);
+    if rci != kboot_orm::SQLITE_DONE {
+        let _ = kboot_orm::db_rollback(db);
+        return IDEM_IN_PROGRESS, kboot_ddd::err_infra("idempotency_insert_failed", "failed inserting idempotency key");
+    }
 
     if kboot_orm::sqlite_changes(db.handle) > 0 {
         let ec = kboot_orm::db_commit(db);
         if kboot_ddd::is_err(ec) { return IDEM_IN_PROGRESS, ec; }
+        lease_epoch_out = 1;
         return IDEM_ACQUIRED, kboot_ddd::ok_err();
     }
 
-    // Key already exists: inspect stored request_hash & status
+    // Key already exists: inspect stored request_hash, status, lease & epoch
     let sel, es = kboot_orm::db_prepare(db,
-        "SELECT request_hash, status, http_status, response_body FROM _kboot_idempotency WHERE scope_key = ? LIMIT 1");
+        "SELECT request_hash, status, http_status, response_body, lease_expires_at_ms, lease_epoch FROM _kboot_idempotency WHERE scope_key = ? LIMIT 1");
     if kboot_ddd::is_err(es) { let _ = kboot_orm::db_rollback(db); return IDEM_IN_PROGRESS, es; }
     let _ = kboot_orm::sqlite_bind_text(sel, 1, scope_key);
-    if kboot_orm::sqlite_step(sel) != kboot_orm::SQLITE_ROW {
+    let sel_rc = kboot_orm::sqlite_step(sel);
+    if sel_rc != kboot_orm::SQLITE_ROW {
         kboot_orm::sqlite_finalize(sel);
         let _ = kboot_orm::db_rollback(db);
-        return IDEM_IN_PROGRESS, kboot_ddd::ok_err();
+        if sel_rc == kboot_orm::SQLITE_DONE { return IDEM_IN_PROGRESS, kboot_ddd::ok_err(); }
+        return IDEM_IN_PROGRESS, kboot_ddd::err_infra("idempotency_select_failed", "failed selecting idempotency key");
     }
     var stored_hash: u8[>..] = []; kboot_orm::stmt_text(sel, 0, stored_hash);
     var status: u8[>..] = []; kboot_orm::stmt_text(sel, 1, status);
     let http_st = kboot_orm::sqlite_col_int(sel, 2) as! i32;
     var body: u8[>..] = []; kboot_orm::stmt_text(sel, 3, body);
+    let cur_lease_exp = kboot_orm::sqlite_col_int(sel, 4);
+    let cur_epoch = kboot_orm::sqlite_col_int(sel, 5);
     kboot_orm::sqlite_finalize(sel);
-    let _ = kboot_orm::db_commit(db);
 
+    // Tombstone reuse: aborted rows preserve monotonic lease_epoch (prevents ABA epoch reuse!)
+    if status[..] == "aborted" {
+        if !allow_reclaim {
+            let _ = kboot_orm::db_commit(db);
+            return IDEM_IN_PROGRESS, kboot_ddd::err_conflict("idempotency_requires_fenced_api", "aborted idempotency key requires fenced API to reclaim");
+        }
+        let next_epoch = cur_epoch + 1;
+        let rec_ab, er_ab = kboot_orm::db_prepare(db, """
+            UPDATE _kboot_idempotency
+            SET request_hash = ?, status = 'in_progress', http_status = 0, response_body = '',
+                created_at_ms = ?, completed_at_ms = 0, lease_expires_at_ms = ?, lease_epoch = ?
+            WHERE scope_key = ? AND status = 'aborted' AND lease_epoch = ?
+            """);
+        if kboot_ddd::is_err(er_ab) { let _ = kboot_orm::db_rollback(db); return IDEM_IN_PROGRESS, er_ab; }
+        let _ = kboot_orm::sqlite_bind_text(rec_ab, 1, request_hash);
+        let _ = kboot_orm::sqlite_bind_int(rec_ab, 2, now_ms);
+        let _ = kboot_orm::sqlite_bind_int(rec_ab, 3, lease_exp);
+        let _ = kboot_orm::sqlite_bind_int(rec_ab, 4, next_epoch);
+        let _ = kboot_orm::sqlite_bind_text(rec_ab, 5, scope_key);
+        let _ = kboot_orm::sqlite_bind_int(rec_ab, 6, cur_epoch);
+        let rca = kboot_orm::sqlite_step(rec_ab);
+        kboot_orm::sqlite_finalize(rec_ab);
+        if rca != kboot_orm::SQLITE_DONE {
+            let _ = kboot_orm::db_rollback(db);
+            return IDEM_IN_PROGRESS, kboot_ddd::err_infra("idempotency_reclaim_failed", "failed reclaiming aborted idempotency key");
+        }
+        if kboot_orm::sqlite_changes(db.handle) > 0 {
+            let ec = kboot_orm::db_commit(db);
+            if kboot_ddd::is_err(ec) { return IDEM_IN_PROGRESS, ec; }
+            lease_epoch_out = next_epoch;
+            return IDEM_ACQUIRED, kboot_ddd::ok_err();
+        }
+        let ec = kboot_orm::db_commit(db);
+        if kboot_ddd::is_err(ec) { return IDEM_IN_PROGRESS, ec; }
+        return IDEM_IN_PROGRESS, kboot_ddd::ok_err();
+    }
     if stored_hash[..] != request_hash {
+        let ec = kboot_orm::db_commit(db);
+        if kboot_ddd::is_err(ec) { return IDEM_IN_PROGRESS, ec; }
         return IDEM_CONFLICT, kboot_ddd::ok_err();
     }
     if status[..] == "completed" {
+        let ec = kboot_orm::db_commit(db);
+        if kboot_ddd::is_err(ec) { return IDEM_IN_PROGRESS, ec; }
         cached_status_out = http_st;
         cached_body_out.clear();
         cached_body_out.append(body[..]);
         return IDEM_REPLAY, kboot_ddd::ok_err();
     }
+    // Crash recovery: reclaim expired in_progress lease and bump lease_epoch to fence stale owner
+    if status[..] == "in_progress" && cur_lease_exp > 0 && cur_lease_exp <= now_ms {
+        if !allow_reclaim {
+            let _ = kboot_orm::db_commit(db);
+            return IDEM_IN_PROGRESS, kboot_ddd::err_conflict("idempotency_requires_fenced_api", "expired idempotency lease requires fenced API to reclaim");
+        }
+        let next_epoch = cur_epoch + 1;
+        let rec, er = kboot_orm::db_prepare(db, """
+            UPDATE _kboot_idempotency
+            SET created_at_ms = ?, lease_expires_at_ms = ?, lease_epoch = ?
+            WHERE scope_key = ? AND status = 'in_progress' AND lease_expires_at_ms = ? AND lease_epoch = ?
+            """);
+        if kboot_ddd::is_err(er) { let _ = kboot_orm::db_rollback(db); return IDEM_IN_PROGRESS, er; }
+        let _ = kboot_orm::sqlite_bind_int(rec, 1, now_ms);
+        let _ = kboot_orm::sqlite_bind_int(rec, 2, lease_exp);
+        let _ = kboot_orm::sqlite_bind_int(rec, 3, next_epoch);
+        let _ = kboot_orm::sqlite_bind_text(rec, 4, scope_key);
+        let _ = kboot_orm::sqlite_bind_int(rec, 5, cur_lease_exp);
+        let _ = kboot_orm::sqlite_bind_int(rec, 6, cur_epoch);
+        let rcr = kboot_orm::sqlite_step(rec);
+        kboot_orm::sqlite_finalize(rec);
+        if rcr != kboot_orm::SQLITE_DONE {
+            let _ = kboot_orm::db_rollback(db);
+            return IDEM_IN_PROGRESS, kboot_ddd::err_infra("idempotency_reclaim_failed", "failed reclaiming expired idempotency lease");
+        }
+        if kboot_orm::sqlite_changes(db.handle) > 0 {
+            let ec = kboot_orm::db_commit(db);
+            if kboot_ddd::is_err(ec) { return IDEM_IN_PROGRESS, ec; }
+            lease_epoch_out = next_epoch;
+            return IDEM_ACQUIRED, kboot_ddd::ok_err();
+        }
+    }
+    let ec = kboot_orm::db_commit(db);
+    if kboot_ddd::is_err(ec) { return IDEM_IN_PROGRESS, ec; }
     return IDEM_IN_PROGRESS, kboot_ddd::ok_err();
 }
 
-// Finalize a claimed Idempotency-Key with its deterministic cached HTTP response.
-fn idempotency_complete(db: const kboot_orm::Db&, scope_key: const u8[:], http_status: i32,
-                        response_body: const u8[:], now_ms: i64) -> bool, kboot_ddd::DomainError {
+fn idempotency_begin_fenced(db: const kboot_orm::Db&, scope_key: const u8[:], request_hash: const u8[:],
+                            now_ms: i64, lease_ttl_ms: i64, lease_epoch_out: i64&,
+                            cached_status_out: i32&, cached_body_out: u8[>..]&) -> i32, kboot_ddd::DomainError {
+    return idempotency_begin_impl(db, scope_key, request_hash, now_ms, lease_ttl_ms, true, lease_epoch_out, cached_status_out, cached_body_out);
+}
+
+fn idempotency_begin_with_ttl(db: const kboot_orm::Db&, scope_key: const u8[:], request_hash: const u8[:],
+                              now_ms: i64, lease_ttl_ms: i64,
+                              cached_status_out: i32&, cached_body_out: u8[>..]&) -> i32, kboot_ddd::DomainError {
+    var ep: i64 = 0;
+    return idempotency_begin_impl(db, scope_key, request_hash, now_ms, lease_ttl_ms, false, ep, cached_status_out, cached_body_out);
+}
+
+fn idempotency_begin(db: const kboot_orm::Db&, scope_key: const u8[:], request_hash: const u8[:],
+                     now_ms: i64, cached_status_out: i32&, cached_body_out: u8[>..]&) -> i32, kboot_ddd::DomainError {
+    return idempotency_begin_with_ttl(db, scope_key, request_hash, now_ms, 60000, cached_status_out, cached_body_out);
+}
+
+// Finalize a claimed Idempotency-Key ONLY if caller still holds an unexpired `lease_epoch`.
+fn idempotency_complete_fenced(db: const kboot_orm::Db&, scope_key: const u8[:], lease_epoch: i64,
+                               http_status: i32, response_body: const u8[:], now_ms: i64) -> bool, kboot_ddd::DomainError {
     let upd, eu = kboot_orm::db_prepare(db, """
         UPDATE _kboot_idempotency
-        SET status = 'completed', http_status = ?, response_body = ?, completed_at_ms = ?
-        WHERE scope_key = ? AND status = 'in_progress'
+        SET status = 'completed', http_status = ?, response_body = ?, completed_at_ms = ?, lease_expires_at_ms = 0
+        WHERE scope_key = ? AND status = 'in_progress' AND lease_epoch = ?
+          AND (lease_expires_at_ms = 0 OR lease_expires_at_ms > ?)
         """);
     if kboot_ddd::is_err(eu) { return false, eu; }
     let _ = kboot_orm::sqlite_bind_int(upd, 1, http_status);
     let _ = kboot_orm::sqlite_bind_text(upd, 2, response_body);
     let _ = kboot_orm::sqlite_bind_int(upd, 3, now_ms);
     let _ = kboot_orm::sqlite_bind_text(upd, 4, scope_key);
-    let _ = kboot_orm::sqlite_step(upd);
+    let _ = kboot_orm::sqlite_bind_int(upd, 5, lease_epoch);
+    let _ = kboot_orm::sqlite_bind_int(upd, 6, now_ms);
+    let rc = kboot_orm::sqlite_step(upd);
     kboot_orm::sqlite_finalize(upd);
+    if rc != kboot_orm::SQLITE_DONE {
+        return false, kboot_ddd::err_infra("idempotency_complete_failed", "failed completing idempotency key");
+    }
     return kboot_orm::sqlite_changes(db.handle) > 0, kboot_ddd::ok_err();
 }
 
-// Abort an in-progress Idempotency-Key if execution failed before producing a final side effect.
-fn idempotency_abort(db: const kboot_orm::Db&, scope_key: const u8[:]) -> bool {
-    let del, ed = kboot_orm::db_prepare(db,
-        "DELETE FROM _kboot_idempotency WHERE scope_key = ? AND status = 'in_progress'");
+// Legacy non-reclaim complete (fenced to epoch 1 & unexpired lease so stale callers can never overwrite reclaimed rows).
+fn idempotency_complete(db: const kboot_orm::Db&, scope_key: const u8[:], http_status: i32,
+                        response_body: const u8[:], now_ms: i64) -> bool, kboot_ddd::DomainError {
+    return idempotency_complete_fenced(db, scope_key, 1, http_status, response_body, now_ms);
+}
+
+// Abort an in-progress Idempotency-Key ONLY if caller still holds `lease_epoch`.
+// Tombstones status='aborted' instead of DELETE so `lease_epoch` stays strictly monotonic (prevents ABA reuse!).
+fn idempotency_abort_fenced(db: const kboot_orm::Db&, scope_key: const u8[:], lease_epoch: i64) -> bool {
+    let upd, ed = kboot_orm::db_prepare(db,
+        "UPDATE _kboot_idempotency SET status = 'aborted', lease_expires_at_ms = 0 WHERE scope_key = ? AND status = 'in_progress' AND lease_epoch = ?");
     if kboot_ddd::is_err(ed) { return false; }
-    let _ = kboot_orm::sqlite_bind_text(del, 1, scope_key);
-    let _ = kboot_orm::sqlite_step(del);
-    kboot_orm::sqlite_finalize(del);
+    let _ = kboot_orm::sqlite_bind_text(upd, 1, scope_key);
+    let _ = kboot_orm::sqlite_bind_int(upd, 2, lease_epoch);
+    let rc = kboot_orm::sqlite_step(upd);
+    kboot_orm::sqlite_finalize(upd);
+    if rc != kboot_orm::SQLITE_DONE { return false; }
     return kboot_orm::sqlite_changes(db.handle) > 0;
+}
+
+// Legacy non-reclaim abort (fenced to epoch 1 so stale callers can never abort reclaimed rows).
+fn idempotency_abort(db: const kboot_orm::Db&, scope_key: const u8[:]) -> bool {
+    return idempotency_abort_fenced(db, scope_key, 1);
 }
 
 // Atomic Consumer Inbox: returns true ONLY on the very first process to receive `event_id`.
@@ -360,8 +635,11 @@ fn mesh_inbox_accept(db: const kboot_orm::Db&, event_id: const u8[:], event_type
     let _ = kboot_orm::sqlite_bind_text(ins, 3, source_service);
     let _ = kboot_orm::sqlite_bind_text(ins, 4, payload_json);
     let _ = kboot_orm::sqlite_bind_int(ins, 5, now_ms);
-    let _ = kboot_orm::sqlite_step(ins);
+    let rc = kboot_orm::sqlite_step(ins);
     kboot_orm::sqlite_finalize(ins);
+    if rc != kboot_orm::SQLITE_DONE {
+        return false, kboot_ddd::err_infra("inbox_accept_failed", "failed inserting inbox event");
+    }
     return kboot_orm::sqlite_changes(db.handle) > 0, kboot_ddd::ok_err();
 }
 
@@ -373,13 +651,27 @@ fn is_retryable_status(status: i32) -> bool {
     return status <= 0 || status == 502 || status == 503 || status == 504;
 }
 
+fn is_circuit_failure_status(status: i32) -> bool {
+    return status <= 0 || status >= 500;
+}
+
 fn rpc_call_raw(db: const kboot_orm::Db&, service_name: const u8[:], method: const u8[:],
                 path: const u8[:], body: const u8[:], trace_id: const u8[:],
                 idempotency_key: const u8[:], bearer: const u8[:],
                 cb: CircuitBreaker&, rr_cursor: i64&, timeout_ms: i32, max_attempts: i64,
                 status_out: i32&, resp_body_out: u8[>..]&) -> kboot_ddd::DomainError {
+    if method.len == 0 || path.len == 0 || path[0] != '/' || find(method, " ") >= 0 || find(path, " ") >= 0 ||
+       mesh_has_crlf_or_nul(method) || mesh_has_crlf_or_nul(path) ||
+       mesh_has_crlf_or_nul(trace_id) || mesh_has_crlf_or_nul(idempotency_key) ||
+       mesh_has_crlf_or_nul(bearer) {
+        status_out = 400;
+        return kboot_ddd::err_validation("rpc_headers", "invalid control, path, or whitespace character in RPC request metadata");
+    }
+
     let now = kboot_ddd::now_ms();
-    if !cb_allow(cb, now) {
+    var admitted_state: i32 = 0;
+    var admitted_epoch: i64 = 0;
+    if !cb_allow_token(cb, now, admitted_state, admitted_epoch) {
         status_out = 503;
         return kboot_ddd::err_infra("circuit_open", "downstream circuit breaker is open");
     }
@@ -387,7 +679,7 @@ fn rpc_call_raw(db: const kboot_orm::Db&, service_name: const u8[:], method: con
     var instances: ServiceInstance[>..<] = [];
     let count = service_discover_healthy(db, service_name, now, instances);
     if count == 0 {
-        cb_record_failure(cb, now);
+        cb_record_failure_token(cb, now, admitted_state, admitted_epoch);
         status_out = 503;
         return kboot_ddd::err_infra("no_healthy_instances", "no healthy service instances found");
     }
@@ -397,13 +689,19 @@ fn rpc_call_raw(db: const kboot_orm::Db&, service_name: const u8[:], method: con
     if idempotency_key.len > 0 { format(hdrs, "Idempotency-Key: ", idempotency_key, "\r\n"); }
     if bearer.len > 0 { format(hdrs, "Authorization: Bearer ", bearer, "\r\n"); }
 
+    // For non-idempotent POST/PATCH without Idempotency-Key, only failover on pre-connect
+    // refusal (st == -2, zero bytes sent) — never retry after bytes may have been delivered.
+    let non_idemp = (method == "POST" || method == "PATCH") && idempotency_key.len == 0;
     let attempts = if max_attempts < 1 { 1 } else if max_attempts > count { count } else { max_attempts };
-    let start_idx = rr_cursor % count;
+    let start_idx = (rr_cursor & 0x7FFFFFFFFFFFFFFF) % count;
     rr_cursor += 1;
 
     var last_status: i32 = -1;
     for a in attempts {
         let inst = instances[(start_idx + a) % count];
+        if !mesh_is_valid_host(inst.host[..]) || inst.port <= 0 || inst.port > 65535 {
+            continue;
+        }
         var rh: u8[>..] = [];
         resp_body_out.clear();
         let st = kboot_http::client_request(
@@ -413,13 +711,20 @@ fn rpc_call_raw(db: const kboot_orm::Db&, service_name: const u8[:], method: con
         );
         last_status = st;
         if !is_retryable_status(st) {
-            cb_record_success(cb);
+            if is_circuit_failure_status(st) {
+                cb_record_failure_token(cb, kboot_ddd::now_ms(), admitted_state, admitted_epoch);
+            } else {
+                cb_record_success_token(cb, admitted_state, admitted_epoch);
+            }
             status_out = st;
             return kboot_ddd::ok_err();
         }
+        if non_idemp && st != -2 {
+            break;
+        }
     }
 
-    cb_record_failure(cb, kboot_ddd::now_ms());
+    cb_record_failure_token(cb, kboot_ddd::now_ms(), admitted_state, admitted_epoch);
     status_out = if last_status > 0 { last_status } else { 503 };
     return kboot_ddd::err_infra("downstream_failed", "all downstream service attempts failed");
 }
@@ -437,7 +742,9 @@ fn rpc_post_json<ReqDto, RespDto>(db: const kboot_orm::Db&, service_name: const 
                            bearer, cb, rr_cursor, timeout_ms, 3, status_out, resp_raw);
     if kboot_ddd::is_err(err) { return err; }
     if status_out >= 200 && status_out < 300 && resp_raw.len > 0 {
-        let _ = kboot_validation::from_json(resp_raw[..], resp_dto);
+        if !kboot_validation::from_json(resp_raw[..], resp_dto) {
+            return kboot_ddd::err_infra("rpc_decode_failed", "failed decoding JSON RPC response");
+        }
     }
     return kboot_ddd::ok_err();
 }
@@ -453,7 +760,7 @@ fn webhook_sign(event_id: const u8[:], payload_json: const u8[:], secret: const 
 }
 
 fn webhook_verify(event_id: const u8[:], payload_json: const u8[:], sig_hex: const u8[:], secret: const u8[:]) -> bool {
-    if sig_hex.len != 64 { return false; }
+    if secret.len == 0 || sig_hex.len != 64 { return false; }
     var expected: u8[>..] = [];
     webhook_sign(event_id, payload_json, secret, expected);
     return kboot_auth::ct_eq(expected[..], sig_hex);
@@ -464,20 +771,30 @@ fn webhook_verify(event_id: const u8[:], payload_json: const u8[:], sig_hex: con
 fn mesh_relay_outbox_once(db: const kboot_orm::Db&, target_service: const u8[:], webhook_path: const u8[:],
                           webhook_secret: const u8[:], cb: CircuitBreaker&, rr_cursor: i64&,
                           now_ms: i64, lease_ms: i64, max_attempts: i64) -> i32, kboot_ddd::DomainError {
+    if webhook_secret.len == 0 {
+        return -1, kboot_ddd::err_validation("webhook_secret", "webhook signing secret must not be empty");
+    }
     var ev = kboot_orm::ClaimedOutboxEvent { .. };
     var payload: u8[>..] = [];
-    let claimed, cerr = kboot_orm::outbox_claim_next(db, now_ms, lease_ms, ev, payload);
-    if kboot_ddd::is_err(cerr) || !claimed { return 0, cerr; }
+    let claimed, cerr = kboot_orm::outbox_claim_next_bounded(db, now_ms, lease_ms, max_attempts, ev, payload);
+    if kboot_ddd::is_err(cerr) { return -1, cerr; }
+    if !claimed { return 0, kboot_ddd::ok_err(); }
+
+    if payload.len > 0 && !kboot_ddd::is_valid_json_value(payload[..]) {
+        let _, _ = kboot_orm::outbox_mark_failed(db, ev, 1, now_ms, 0);
+        return -1, kboot_ddd::err_invariant("invalid_outbox_payload", "outbox event payload is not valid JSON");
+    }
+    let eff_payload = if payload.len > 0 { payload[..] } else { "{}" };
 
     var sig: u8[>..] = [];
-    webhook_sign(ev.event_id[..], payload[..], webhook_secret, sig);
+    webhook_sign(ev.event_id[..], eff_payload, webhook_secret, sig);
 
     // Wrap envelope so downstream verifies signature & event_id atomically
     var env_body: u8[>..] = [];
     env_body.append("{\"event_id\":"); json::format_string(env_body, ev.event_id[..]);
     env_body.append(",\"event_type\":"); json::format_string(env_body, ev.event_type[..]);
     env_body.append(",\"signature\":"); json::format_string(env_body, sig[..]);
-    env_body.append(",\"payload\":"); env_body.append(if payload.len > 0 { payload[..] } else { "{}" });
+    env_body.append(",\"payload\":"); env_body.append(eff_payload);
     env_body.push('}');
 
     var status: i32 = 0;
@@ -485,9 +802,13 @@ fn mesh_relay_outbox_once(db: const kboot_orm::Db&, target_service: const u8[:],
     let rerr = rpc_call_raw(db, target_service, "POST", webhook_path, env_body[..],
                             ev.correlation_id[..], ev.event_id[..], "", cb, rr_cursor, 3000, 3, status, rbody);
     if !kboot_ddd::is_err(rerr) && status >= 200 && status < 300 {
-        let _, perr = kboot_orm::outbox_mark_published(db, ev);
-        return 1, perr;
+        let marked, perr = kboot_orm::outbox_mark_published(db, ev);
+        if kboot_ddd::is_err(perr) { return -1, perr; }
+        if !marked { return -1, kboot_ddd::err_concurrency("outbox lease lost before publish confirmation"); }
+        return 1, kboot_ddd::ok_err();
     }
-    let _, ferr = kboot_orm::outbox_mark_failed(db, ev, max_attempts, kboot_ddd::now_ms(), 1000);
-    return -1, ferr;
+    let _, ferr = kboot_orm::outbox_mark_failed(db, ev, max_attempts, now_ms, 1000);
+    if kboot_ddd::is_err(rerr) { return -1, rerr; }
+    if kboot_ddd::is_err(ferr) { return -1, ferr; }
+    return -1, kboot_ddd::err_infra("webhook_rejected", "downstream webhook returned non-2xx status");
 }

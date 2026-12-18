@@ -1,11 +1,11 @@
 KLOCK	1
-project	kboot_mesh	.	0.6.0	4fc46c1d4b6b45dc97ba84cac1d0ff5091be38c9464430412d82c33c86d68c9a
-path	kboot_ddd	../kboot-ddd	0.5.0		dadcfc59dce70184927b3c97697e24c2df8386591c99207944a263b72cb1d502	
-path	kboot_config	../kboot-config	0.5.0		4b94561a8345060fe26ab3273edbaa93e73be64dd3db5bca7988a3544e8ba8ef	
-path	kboot_auth	../kboot-auth	0.5.0		d2c2b5e51b62b83477584693cafaf5c2e7e386a93234f430df25d65992b1b247	
-path	kboot_validation	../kboot-validation	0.5.0		2cc6742bf632f516757aa64ceee7e7ea18c58ccfaee4552a8e5b2515c4441176	
-path	kboot_http	../kboot-http	0.5.0		625577c4326b29c112a6edc7312b8e5d29447fa43181af2242100e6fac224b8d	
-path	kboot_orm	../kboot-orm	0.5.0		50ee136396e2d8b37d5d3085455aa89a508f3d9c6385259ef1c40b61ea9c0ad2	
+project	kboot_mesh	.	0.6.0	1b412f2940a82e83264d92862bd41c2eaad9968029b23874e78dcc3bf7808902
+path	kboot_ddd	../kboot-ddd	0.5.0		5d0883cf6ea179fbf90cf0703f1d083715e539495c850b00a78c5e00dc8fc2a4	
+path	kboot_config	../kboot-config	0.5.0		4ed1471c0ab95f88d42230f45ada01c3f7bd05bd8f826cfbf27c3c2fe366c8fb	
+path	kboot_auth	../kboot-auth	0.5.0		393d281598d80b2deaae0cf206b86b155a4f863cb2b71349a70b47475325704a	
+path	kboot_validation	../kboot-validation	0.5.0		7748b3f78bf509a3fca17fc9033f4e64778355b9981c45182013e145cdf6f094	
+path	kboot_http	../kboot-http	0.5.0		29fb683e13ee13b7dfb7cc48c449ccfb84f81675b71f848e160fd6a4eaa7c3ac	
+path	kboot_orm	../kboot-orm	0.5.0		0c6c399e5e61cc54e12e825f08b54b090533f58ff0901771b477062c5f39e31e	
 edge	0	1	run	
 edge	0	2	run	
 edge	0	3	run	
@@ -18,4 +18,4 @@ edge	5	1	run
 edge	5	2	run	
 edge	5	4	run	
 edge	6	1	run	
-checksum	c264805daaf5a5d697d5b6bddd80e9db4660dcbce8c8cf8cb801914790bf1aca
+checksum	3414538740f34d8f7a884905f9977e427db80be890a5c50210a3d71e8a8929c6

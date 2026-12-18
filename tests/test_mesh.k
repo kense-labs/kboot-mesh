@@ -25,6 +25,7 @@ fn main() {
     assert(kboot_mesh::service_pick_round_robin(db, "ledger", 2000, rr, i2));
     assert(i1.instance_id[..] != i2.instance_id[..]);
     assert(kboot_mesh::service_deregister(db, "ledger", "l-0"));
+    assert(!kboot_mesh::service_heartbeat(db, "ledger", "l-0", 5000, 2000)); // draining instance must not resurrect!
     var list: kboot_mesh::ServiceInstance[>..<] = [];
     assert(kboot_mesh::service_discover_healthy(db, "ledger", 2000, list) == 1);
     assert(kboot_mesh::service_discover_healthy(db, "ledger", 7000, list) == 0); // expired!
@@ -46,6 +47,34 @@ fn main() {
     kboot_mesh::cb_record_success(cb);
     assert(cb.state == kboot_mesh::CB_CLOSED && cb.failure_count == 0);
 
+    // 2b. Late CB_CLOSED response arriving during CB_HALF_OPEN must NOT corrupt probe state!
+    var cb2 = kboot_mesh::CircuitBreaker { failure_threshold: 1, reset_timeout_ms: 1000, half_open_max_probes: 1, success_threshold: 1, .. };
+    var st_closed: i32 = 0; var ep_closed: i64 = 0;
+    assert(kboot_mesh::cb_allow_token(cb2, 100, st_closed, ep_closed));
+    assert(st_closed == kboot_mesh::CB_CLOSED && ep_closed == 1);
+    // Another request trips CB_OPEN, then timeout enters CB_HALF_OPEN with probe 1 in flight
+    kboot_mesh::cb_record_failure_token(cb2, 100, kboot_mesh::CB_CLOSED, 0);
+    assert(cb2.state == kboot_mesh::CB_OPEN);
+    var st_ho: i32 = 0; var ep_ho: i64 = 0;
+    assert(kboot_mesh::cb_allow_token(cb2, 1200, st_ho, ep_ho));
+    assert(cb2.state == kboot_mesh::CB_HALF_OPEN && st_ho == kboot_mesh::CB_HALF_OPEN && ep_ho == 1);
+    // Stale CB_CLOSED request finishes now with failure or success -> MUST be ignored!
+    kboot_mesh::cb_record_failure_token(cb2, 1205, st_closed, ep_closed);
+    assert(cb2.state == kboot_mesh::CB_HALF_OPEN && cb2.half_open_in_flight == 1);
+    kboot_mesh::cb_record_success_token(cb2, st_closed, ep_closed);
+    assert(cb2.state == kboot_mesh::CB_HALF_OPEN && cb2.half_open_successes == 0);
+    // Real probe succeeds -> closes circuit
+    kboot_mesh::cb_record_success_token(cb2, st_ho, ep_ho);
+    assert(cb2.state == kboot_mesh::CB_CLOSED);
+    // Pass-3 regression: cb_record_failure_epoch(cb, now, 0) during CB_HALF_OPEN must NOT forge half-open epoch!
+    kboot_mesh::cb_record_failure_token(cb2, 1300, kboot_mesh::CB_CLOSED, 0);
+    assert(cb2.state == kboot_mesh::CB_OPEN);
+    assert(kboot_mesh::cb_allow_token(cb2, 2400, st_ho, ep_ho) && cb2.state == kboot_mesh::CB_HALF_OPEN);
+    kboot_mesh::cb_record_failure_epoch(cb2, 2405, 0);
+    assert(cb2.state == kboot_mesh::CB_HALF_OPEN);
+    kboot_mesh::cb_record_success_token(cb2, st_ho, ep_ho);
+    assert(cb2.state == kboot_mesh::CB_CLOSED);
+
     // 3. Idempotency-Key Store (Acquire -> In-Progress -> Complete -> Replay -> Hash Conflict)
     var st_out: i32 = 0;
     var body_out: u8[>..] = [];
@@ -60,14 +89,148 @@ fn main() {
     let r3, _ = kboot_mesh::idempotency_begin(db, "debit:k1", "hashA", 1020, st_out, body_out);
     assert(r3 == kboot_mesh::IDEM_REPLAY && st_out == 200 && body_out[..] == "{\"ok\":true}");
 
+    // 3b. Crash-recovery lease reclamation bumps lease_epoch and fences stale slow owners!
+    var f_ep1: i64 = 0;
+    var f_ep2: i64 = 0;
+    let rc1, _ = kboot_mesh::idempotency_begin_fenced(db, "debit:crash", "hashC", 2000, 500, f_ep1, st_out, body_out);
+    assert(rc1 == kboot_mesh::IDEM_ACQUIRED && f_ep1 == 1);
+    let rc2, _ = kboot_mesh::idempotency_begin_with_ttl(db, "debit:crash", "hashC", 2200, 500, st_out, body_out);
+    assert(rc2 == kboot_mesh::IDEM_IN_PROGRESS);
+    let rc3, _ = kboot_mesh::idempotency_begin_fenced(db, "debit:crash", "hashC", 2600, 500, f_ep2, st_out, body_out);
+    assert(rc3 == kboot_mesh::IDEM_ACQUIRED && f_ep2 == 2);
+    // Stale owner (epoch 1) cannot complete OR abort epoch 2's row!
+    let stale_comp, _ = kboot_mesh::idempotency_complete_fenced(db, "debit:crash", f_ep1, 200, "{\"stale\":1}", 2610);
+    assert(!stale_comp);
+    assert(!kboot_mesh::idempotency_abort_fenced(db, "debit:crash", f_ep1));
+    // Current owner (epoch 2) completes cleanly
+    let cur_comp, _ = kboot_mesh::idempotency_complete_fenced(db, "debit:crash", f_ep2, 200, "{\"winner\":2}", 2620);
+    assert(cur_comp);
+
+    // 3b2. Pass-3 P0 regression: ABA lease_epoch monotonicity across abort tombstone!
+    var aba_ep1: i64 = 0; var aba_ep2: i64 = 0; var aba_ep3: i64 = 0;
+    let ab1, _ = kboot_mesh::idempotency_begin_fenced(db, "debit:aba", "h1", 3000, 100, aba_ep1, st_out, body_out);
+    assert(ab1 == kboot_mesh::IDEM_ACQUIRED && aba_ep1 == 1);
+    let ab2, _ = kboot_mesh::idempotency_begin_fenced(db, "debit:aba", "h1", 3200, 100, aba_ep2, st_out, body_out);
+    assert(ab2 == kboot_mesh::IDEM_ACQUIRED && aba_ep2 == 2);
+    assert(kboot_mesh::idempotency_abort_fenced(db, "debit:aba", aba_ep2));
+    let ab3, _ = kboot_mesh::idempotency_begin_fenced(db, "debit:aba", "h1", 3250, 100, aba_ep3, st_out, body_out);
+    assert(ab3 == kboot_mesh::IDEM_ACQUIRED && aba_ep3 == 3); // monotonic! NEVER reset to 1!
+    // Stale W1 (epoch 1) CANNOT complete or abort W3's epoch-3 lease!
+    let aba_steal, _ = kboot_mesh::idempotency_complete_fenced(db, "debit:aba", aba_ep1, 200, "{\"stolen\":1}", 3260);
+    assert(!aba_steal && !kboot_mesh::idempotency_abort_fenced(db, "debit:aba", aba_ep1));
+    let aba_ok, _ = kboot_mesh::idempotency_complete_fenced(db, "debit:aba", aba_ep3, 200, "{\"w3\":true}", 3270);
+    assert(aba_ok);
+
+    // 3c. Reject CRLF and whitespace injection in RPC metadata & invalid service hosts/ports
+    assert(kboot_ddd::is_err(kboot_mesh::service_register(db, "bad", "b-0", "evil\r\nHost: x", 80, 5000, 1000)));
+    assert(kboot_ddd::is_err(kboot_mesh::service_register(db, "bad", "b-1", "127.0.0.1", 0, 5000, 1000)));
+    var bad_st: i32 = 0;
+    var bad_rb: u8[>..] = [];
+    let crlf_err = kboot_mesh::rpc_call_raw(db, "ledger", "GET", "/ok", "", "trc\r\nX-Evil: 1", "", "", cb, rr, 1000, 1, bad_st, bad_rb);
+    assert(kboot_ddd::is_err(crlf_err) && bad_st == 400);
+    let sp_err = kboot_mesh::rpc_call_raw(db, "ledger", "GET", "/ok HTTP/1.1", "", "", "", "", cb, rr, 1000, 1, bad_st, bad_rb);
+    assert(kboot_ddd::is_err(sp_err) && bad_st == 400);
+    let tab_err = kboot_mesh::rpc_call_raw(db, "ledger", "GET", "/ok\tbad", "", "", "", "", cb, rr, 1000, 1, bad_st, bad_rb);
+    assert(kboot_ddd::is_err(tab_err) && bad_st == 400);
+
+    // Pass-4 regressions: CircuitBreaker closed_epoch fences stale pre-outage requests; expired idempotency lease cannot complete;
+    // rpc_call_raw requires origin-form '/' path; mesh_relay_outbox_once rejects empty webhook_secret
+    var cb3 = kboot_mesh::CircuitBreaker { failure_threshold: 2, reset_timeout_ms: 1000, half_open_max_probes: 1, success_threshold: 1, .. };
+    var c_st: i32 = 0; var c_ep_old: i64 = 0;
+    assert(kboot_mesh::cb_allow_token(cb3, 100, c_st, c_ep_old) && c_ep_old == 1);
+    kboot_mesh::cb_record_failure_token(cb3, 100, kboot_mesh::CB_CLOSED, 1);
+    kboot_mesh::cb_record_failure_token(cb3, 100, kboot_mesh::CB_CLOSED, 1);
+    assert(cb3.state == kboot_mesh::CB_OPEN);
+    var p_st: i32 = 0; var p_ep: i64 = 0;
+    assert(kboot_mesh::cb_allow_token(cb3, 1200, p_st, p_ep));
+    kboot_mesh::cb_record_success_token(cb3, p_st, p_ep);
+    assert(cb3.state == kboot_mesh::CB_CLOSED && cb3.closed_epoch == 2);
+    // Fresh failure + stale epoch-1 failure must NOT trip the recovered breaker!
+    kboot_mesh::cb_record_failure_token(cb3, 1300, kboot_mesh::CB_CLOSED, 2);
+    kboot_mesh::cb_record_failure_token(cb3, 1301, kboot_mesh::CB_CLOSED, c_ep_old);
+    assert(cb3.state == kboot_mesh::CB_CLOSED && cb3.failure_count == 1);
+    // Expired idempotency lease cannot be completed even with matching epoch
+    var exp_ep: i64 = 0;
+    let ex1, _ = kboot_mesh::idempotency_begin_fenced(db, "debit:exp_comp", "h1", 5000, 100, exp_ep, st_out, body_out);
+    assert(ex1 == kboot_mesh::IDEM_ACQUIRED && exp_ep == 1);
+    let exp_comp, _ = kboot_mesh::idempotency_complete_fenced(db, "debit:exp_comp", exp_ep, 200, "{}", 5200);
+    assert(!exp_comp);
+    let abs_err = kboot_mesh::rpc_call_raw(db, "ledger", "GET", "http://169.254.169.254/latest", "", "", "", "", cb, rr, 1000, 1, bad_st, bad_rb);
+    assert(kboot_ddd::is_err(abs_err) && bad_st == 400);
+    let _, empty_sec_err = kboot_mesh::mesh_relay_outbox_once(db, "ledger", "/hook", "", cb, rr, 1000, 5000, 3);
+    assert(kboot_ddd::is_err(empty_sec_err));
+
     // 4. Idempotent Webhook Inbox & HMAC signature
     var sig: u8[>..] = [];
     kboot_mesh::webhook_sign("evt_1", "{\"amt\":100}", "wh-sec", sig);
     assert(kboot_mesh::webhook_verify("evt_1", "{\"amt\":100}", sig[..], "wh-sec"));
+    assert(!kboot_mesh::webhook_verify("evt_1", "{\"amt\":100}", sig[..], ""));
     assert(!kboot_mesh::webhook_verify("evt_1", "{\"amt\":999}", sig[..], "wh-sec"));
     let first, _ = kboot_mesh::mesh_inbox_accept(db, "evt_1", "order.paid", "billing", "{\"amt\":100}", 2000);
     let dup, _ = kboot_mesh::mesh_inbox_accept(db, "evt_1", "order.paid", "billing", "{\"amt\":100}", 2001);
     assert(first && !dup);
+
+    // 5. CircuitBreaker legacy & half-open failure helpers + idempotency_abort + negative now_ms
+    var cb_ho = kboot_mesh::CircuitBreaker { failure_threshold: 1, reset_timeout_ms: 100, half_open_max_probes: 1, success_threshold: 1, .. };
+    var hs: i32 = 0; var he: i64 = 0;
+    assert(kboot_mesh::cb_allow_token(cb_ho, 100, hs, he));
+    kboot_mesh::cb_record_failure_token(cb_ho, 100, hs, he);
+    assert(cb_ho.state == kboot_mesh::CB_OPEN);
+    assert(kboot_mesh::cb_allow_token(cb_ho, 300, hs, he) && hs == kboot_mesh::CB_HALF_OPEN);
+    kboot_mesh::cb_record_failure_epoch(cb_ho, 310, he);
+    assert(cb_ho.state == kboot_mesh::CB_OPEN);
+    assert(kboot_mesh::cb_allow_token(cb_ho, 500, hs, he));
+    kboot_mesh::cb_record_success_epoch(cb_ho, he);
+    assert(cb_ho.state == kboot_mesh::CB_CLOSED);
+
+    var ab_ep: i64 = 0;
+    let ab_st, _ = kboot_mesh::idempotency_begin_fenced(db, "debit:abort1", "h1", 5000, 100, ab_ep, st_out, body_out);
+    assert(ab_st == kboot_mesh::IDEM_ACQUIRED);
+    assert(kboot_mesh::idempotency_abort(db, "debit:abort1"));
+    let _, e_neg = kboot_mesh::idempotency_begin_fenced(db, "debit:neg", "h1", -1, 5000, ab_ep, st_out, body_out);
+    assert(kboot_ddd::is_err(e_neg));
+
+    // 6. Readonly DB error paths (PRAGMA query_only=ON)
+    assert(!kboot_ddd::is_err(kboot_orm::db_exec(db, "PRAGMA query_only = ON;")));
+    assert(kboot_ddd::is_err(kboot_mesh::service_register(db, "ro", "r0", "127.0.0.1", 8080, 5000, 1000)));
+    let _, e_ro_id = kboot_mesh::idempotency_begin_fenced(db, "debit:ro", "h1", 5000, 1000, ab_ep, st_out, body_out);
+    assert(kboot_ddd::is_err(e_ro_id));
+    let _, e_ro_cmp = kboot_mesh::idempotency_complete_fenced(db, "debit:exp_comp", 1, 200, "{}", 200);
+    assert(kboot_ddd::is_err(e_ro_cmp));
+    let _, e_ro_inb = kboot_mesh::mesh_inbox_accept(db, "ev_ro", "t", "s", "{}", 100);
+    assert(kboot_ddd::is_err(e_ro_inb));
+    assert(!kboot_ddd::is_err(kboot_orm::db_exec(db, "PRAGMA query_only = OFF;")));
+
+    // Pass-5 regressions: legacy idempotency_begin rejects reclaiming aborted/expired rows (forces fenced API),
+    // and mesh_relay_outbox_once returns -1 on claim error & immediately dead-letters invalid JSON payloads
+    let _, e_leg_ab = kboot_mesh::idempotency_begin(db, "debit:abort1", "h1", 5010, st_out, body_out);
+    assert(kboot_ddd::is_err(e_leg_ab) && kboot_ddd::error_http_status(e_leg_ab) == 409);
+    let r_exp_init, e_exp_init = kboot_mesh::idempotency_begin_with_ttl(db, "debit:leg_exp", "h1", 6000, 100, st_out, body_out);
+    assert(r_exp_init == kboot_mesh::IDEM_ACQUIRED && !kboot_ddd::is_err(e_exp_init));
+    let _, e_leg_exp = kboot_mesh::idempotency_begin_with_ttl(db, "debit:leg_exp", "h1", 6200, 100, st_out, body_out);
+    assert(kboot_ddd::is_err(e_leg_exp) && kboot_ddd::error_http_status(e_leg_exp) == 409);
+
+    var cb_ro = kboot_mesh::CircuitBreaker { .. };
+    var rr_ro: i64 = 0;
+    assert(!kboot_ddd::is_err(kboot_orm::db_exec(db, "PRAGMA query_only = ON;")));
+    let r_ro, e_ro_ob = kboot_mesh::mesh_relay_outbox_once(db, "svc", "/h", "sec", cb_ro, rr_ro, 1000, 5000, 3);
+    assert(r_ro == -1 && kboot_ddd::is_err(e_ro_ob));
+    assert(!kboot_ddd::is_err(kboot_orm::db_exec(db, "PRAGMA query_only = OFF;")));
+
+    // Fluent UFCS & functional scoped cb.call()
+    var fcb = kboot_mesh::CircuitBreaker { failure_threshold: 2, reset_timeout_ms: 1000, success_threshold: 1, .. };
+    assert(fcb.allow(100));
+    assert(fcb.call(100) { kboot_ddd::ok_err() }.is_ok());
+    assert(fcb.call(100) { kboot_ddd::err_infra("up", "down1") }.is_err());
+    assert(fcb.call(100) { kboot_ddd::err_infra("up", "down2") }.is_err());
+    assert(fcb.state == kboot_mesh::CB_OPEN);
+    // Open breaker fails fast without invoking Body!
+    var body_ran = false;
+    let fast_fail = fcb.call(200) { body_ran = true; kboot_ddd::ok_err() };
+    assert(fast_fail.is_err() && !body_ran);
+    // After reset_timeout_ms, half-open probe succeeds and closes breaker
+    assert(fcb.call(1200) { kboot_ddd::ok_err() }.is_ok() && fcb.state == kboot_mesh::CB_CLOSED);
+    let _ = fcb.record_failure(1300).record_success();
 
     print("kboot_mesh tests passed");
 }
