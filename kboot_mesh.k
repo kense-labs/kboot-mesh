@@ -1411,3 +1411,148 @@ fn vec_cosine_similarity(a: const f64[:], b: const f64[:]) -> f64 {
     if denom <= 0.0 { return 0.0; }
     return dot / denom;
 }
+
+// ---------------------------------------------------------------------------
+// P2/P3: External NotifyDispatcher (Pure-K RFC 5321 SMTP + Webhook Backoff)
+// and Streaming OpenAI/Gemini SSE LLM Client (`llm_chat_stream_sse`)
+// ---------------------------------------------------------------------------
+
+const NOTIFY_DELIVERED:   i32 = 1;
+const NOTIFY_RETRYABLE:   i32 = 2;
+const NOTIFY_PERM_BOUNCE: i32 = 3;
+
+fn notify_classify_delivery(status_code: i32) -> i32 {
+    if status_code >= 200 && status_code < 300 { return NOTIFY_DELIVERED; }
+    if status_code == 429 || status_code == 408 || status_code <= 0 ||
+       (status_code >= 400 && status_code < 500 && status_code != 400 && status_code != 401 && status_code != 403 && status_code != 404 && status_code != 422) ||
+       (status_code >= 500 && status_code < 600) {
+        return NOTIFY_RETRYABLE;
+    }
+    return NOTIFY_PERM_BOUNCE;
+}
+
+fn smtp_read_code(sock: i64) -> i32 {
+    var buf: u8[>..] = [];
+    let n = kboot_http::tcp_read(sock, buf, 1024);
+    if n < 3 { return -1; }
+    let code, ok = parse_int(buf[..3], 10);
+    return if ok { code as! i32 } else { -1 };
+}
+
+// Pure-K RFC 5321 SMTP mail client (EHLO -> MAIL FROM -> RCPT TO -> DATA -> QUIT) with bounce code classification.
+fn smtp_send_plain(host: const u8[:], port: i32, mail_from: const u8[:], rcpt_to: const u8[:],
+                   subject: const u8[:], body: const u8[:], timeout_ms: i32,
+                   smtp_code_out: i32&) -> i32 {
+    smtp_code_out = 0;
+    if host.len == 0 || mail_from.len == 0 || rcpt_to.len == 0 ||
+       find(mail_from, "\r") >= 0 || find(mail_from, "\n") >= 0 ||
+       find(rcpt_to, "\r") >= 0 || find(rcpt_to, "\n") >= 0 ||
+       find(subject, "\r") >= 0 || find(subject, "\n") >= 0 {
+        return NOTIFY_PERM_BOUNCE;
+    }
+    let sock = kboot_http::tcp_connect(host, port, timeout_ms);
+    if sock <= 0 { smtp_code_out = -1; return NOTIFY_RETRYABLE; }
+    defer kboot_http::tcp_close(sock);
+
+    let c0 = smtp_read_code(sock);
+    smtp_code_out = c0;
+    if c0 != 220 { return if c0 >= 500 { NOTIFY_PERM_BOUNCE } else { NOTIFY_RETRYABLE }; }
+
+    if !kboot_http::tcp_write_all(sock, "EHLO kboot.local\r\n") { return NOTIFY_RETRYABLE; }
+    let c1 = smtp_read_code(sock); smtp_code_out = c1;
+    if c1 < 200 || c1 >= 300 { return if c1 >= 500 { NOTIFY_PERM_BOUNCE } else { NOTIFY_RETRYABLE }; }
+
+    var cmd: u8[>..] = [];
+    format(cmd, "MAIL FROM:<", mail_from, ">\r\n");
+    if !kboot_http::tcp_write_all(sock, cmd[..]) { return NOTIFY_RETRYABLE; }
+    let c2 = smtp_read_code(sock); smtp_code_out = c2;
+    if c2 < 200 || c2 >= 300 { return if c2 >= 500 { NOTIFY_PERM_BOUNCE } else { NOTIFY_RETRYABLE }; }
+
+    cmd.clear(); format(cmd, "RCPT TO:<", rcpt_to, ">\r\n");
+    if !kboot_http::tcp_write_all(sock, cmd[..]) { return NOTIFY_RETRYABLE; }
+    let c3 = smtp_read_code(sock); smtp_code_out = c3;
+    if c3 < 200 || c3 >= 300 { return if c3 >= 500 { NOTIFY_PERM_BOUNCE } else { NOTIFY_RETRYABLE }; }
+
+    if !kboot_http::tcp_write_all(sock, "DATA\r\n") { return NOTIFY_RETRYABLE; }
+    let c4 = smtp_read_code(sock); smtp_code_out = c4;
+    if c4 != 354 { return if c4 >= 500 { NOTIFY_PERM_BOUNCE } else { NOTIFY_RETRYABLE }; }
+
+    var msg: u8[>..] = [];
+    format(msg, "From: <", mail_from, ">\r\nTo: <", rcpt_to, ">\r\nSubject: ", subject,
+           "\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n", body, "\r\n.\r\n");
+    if !kboot_http::tcp_write_all(sock, msg[..]) { return NOTIFY_RETRYABLE; }
+    let c5 = smtp_read_code(sock); smtp_code_out = c5;
+    let _ = kboot_http::tcp_write_all(sock, "QUIT\r\n");
+    if c5 >= 200 && c5 < 300 { return NOTIFY_DELIVERED; }
+    return if c5 >= 500 { NOTIFY_PERM_BOUNCE } else { NOTIFY_RETRYABLE };
+}
+
+// HMAC-signed external webhook dispatcher with bounded retry & permanent bounce classification.
+fn notify_dispatch_webhook(host: const u8[:], port: i32, path: const u8[:],
+                           payload_json: const u8[:], hmac_secret: const u8[:],
+                           max_attempts: i32, attempts_out: i32&, status_out: i32&) -> i32 {
+    attempts_out = 0; status_out = 0;
+    let lim = if max_attempts < 1 { 1 } else if max_attempts > 5 { 5 } else { max_attempts };
+    var extra: u8[>..] = [];
+    if hmac_secret.len > 0 {
+        var sig: u8[>..] = [];
+        kboot_auth::hmac_sha256_hex(hmac_secret, payload_json, sig);
+        format(extra, "X-Kboot-Signature: sha256=", sig[..], "\r\n");
+    }
+    var rh: u8[>..] = []; var rb: u8[>..] = [];
+    for _ in lim {
+        attempts_out += 1;
+        let st = kboot_http::client_request(host, port, "POST", path, "application/json", extra[..], payload_json, 3000, rh, rb);
+        status_out = st;
+        let cls = notify_classify_delivery(st);
+        if cls != NOTIFY_RETRYABLE { return cls; }
+    }
+    return NOTIFY_RETRYABLE;
+}
+
+// Streaming OpenAI/Gemini-compatible SSE Chat Completions client.
+// Invokes `OnToken(delta_text)` for each streamed token; returning false cancels the TCP stream immediately!
+fn llm_chat_stream_sse<OnToken>(host: const u8[:], port: i32, path: const u8[:], api_key: const u8[:],
+                                req: const LlmChatRequest&, status_out: i32&, tokens_seen_out: i64&) -> bool {
+    tokens_seen_out = 0;
+    var body: u8[>..] = [];
+    body.append("{\"model\":"); json::format_string(body, req.model[..]);
+    body.append(",\"stream\":true");
+    if req.max_tokens > 0 { body.append(",\"max_tokens\":"); format(body, req.max_tokens); }
+    body.append(",\"messages\":[");
+    if req.system_prompt.len > 0 {
+        body.append("{\"role\":\"system\",\"content\":"); json::format_string(body, req.system_prompt[..]); body.append("},");
+    }
+    body.append("{\"role\":\"user\",\"content\":"); json::format_string(body, req.user_prompt[..]); body.append("}]}");
+
+    var extra: u8[>..] = [];
+    if api_key.len > 0 { format(extra, "Authorization: Bearer ", api_key, "\r\n"); }
+
+    return kboot_http::http_post_sse_stream(host, port, path, extra[..], body[..], 15000, status_out) { data =>
+        var tok: u8[>..] = [];
+        var r = json::reader(data);
+        var sbuf: u8[>..] = [];
+        json::each_member(r) { k =>
+            if k == "choices" {
+                json::each_element(r) {
+                    json::each_member(r) { ck =>
+                        if ck == "delta" {
+                            json::each_member(r) { dk =>
+                                if dk == "content" && json::peek(r) == '"' {
+                                    tok.append(json::read_string(r, sbuf));
+                                } else { json::skip(r); }
+                            }
+                        } else { json::skip(r); }
+                    }
+                }
+            } else { json::skip(r); }
+        }
+        let _ = json::finish(r);
+        if tok.len > 0 {
+            tokens_seen_out += 1;
+            OnToken(tok[..])
+        } else {
+            true
+        }
+    };
+}
