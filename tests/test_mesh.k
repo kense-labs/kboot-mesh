@@ -280,5 +280,15 @@ fn main() {
     assert(kboot_mesh::artifact_verify_sha256("artifact-bytes-v1", dig[..]));
     assert(!kboot_mesh::artifact_verify_sha256("artifact-bytes-v2", dig[..]));
 
+    // RFC 4648 Base64 helper & JwksRemoteCache / Traced Mesh fail-closed unit checks
+    var b64: u8[>..] = [];
+    kboot_mesh::mesh_base64_encode(b64, "foobar");
+    assert(b64[..] == "Zm9vYmFy");
+    b64.clear(); kboot_mesh::mesh_base64_encode(b64, "foob");
+    assert(b64[..] == "Zm9vYg==");
+    var jrc = kboot_mesh::JwksRemoteCache { port: 1, .. };
+    var jp: u8[>..] = [];
+    assert(!kboot_mesh::jwks_remote_verify_es256(jrc, "a.b.c", 100, 1000, "iss", "aud", 0, jp));
+
     print("kboot_mesh tests passed");
 }

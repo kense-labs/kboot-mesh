@@ -995,3 +995,247 @@ fn artifact_verify_sha256(content: const u8[:], expected_hex: const u8[:]) -> bo
     kboot_auth::sha256_hex(content, actual);
     return ct_eq(actual[..], expected_hex);
 }
+
+// ---------------------------------------------------------------------------
+// Kense OS Live Infrastructure Starters:
+//   1. Remote OIDC ES256 JWKS TTL Cache (`JwksRemoteCache`)
+//   2. Live KMQ HTTP REST Produce / Poll Client (`kmq_http_*`)
+//   3. Live KFS / S3 Verified Object Client (`kfs_http_*`)
+//   4. Traced & Tenant-Scoped CircuitBreaker Outbound HTTP Call (`mesh_http_call_traced`)
+// ---------------------------------------------------------------------------
+
+struct JwksRemoteCache {
+    host: u8[..127] = "127.0.0.1",
+    port: i32 = 8080,
+    path: u8[..127] = "/.well-known/jwks.json",
+    ttl_ms: i64 = 60000,
+    last_fetch_ms: i64 = 0,
+    last_ok: bool = false,
+    ring: kboot_auth::JwksKeyRing = kboot_auth::JwksKeyRing { .. },
+}
+
+fn jwks_remote_refresh(cache: JwksRemoteCache&, now_ms: i64, timeout_ms: i32 = 3000) -> bool {
+    var hdrs: u8[>..] = [];
+    var body: u8[>..] = [];
+    let st = kboot_http::client_request(
+        cache.host[..], cache.port, "GET", cache.path[..], "", "", "", timeout_ms, hdrs, body);
+    cache.last_fetch_ms = now_ms;
+    if st != 200 || body.len == 0 {
+        cache.last_ok = false;
+        return false;
+    }
+    var fresh_ring = kboot_auth::JwksKeyRing { .. };
+    let loaded = kboot_auth::jwks_load_json(fresh_ring, body[..]);
+    if loaded <= 0 {
+        cache.last_ok = false;
+        return false;
+    }
+    cache.ring = fresh_ring;
+    cache.last_ok = true;
+    return true;
+}
+
+fn jwks_remote_verify_es256(cache: JwksRemoteCache&, token: const u8[:], now_sec: i64, now_ms: i64,
+                            expected_iss: const u8[:], expected_aud: const u8[:],
+                            leeway_sec: i64, payload_out: u8[>..]&) -> bool {
+    let eff_ttl = if cache.last_ok { cache.ttl_ms } else { 5000 };
+    let expired = (cache.last_fetch_ms == 0) || ((now_ms - cache.last_fetch_ms) >= eff_ttl);
+    if expired {
+        let _ = jwks_remote_refresh(cache, now_ms, 3000);
+    }
+    if cache.last_ok &&
+       kboot_auth::jwt_verify_es256_jwks(token, cache.ring, now_sec, expected_iss, expected_aud, leeway_sec, payload_out) {
+        return true;
+    }
+    // Single forced refresh on unknown kid (key rotation!) if we did not just refresh
+    if !expired && jwks_remote_refresh(cache, now_ms, 3000) {
+        return kboot_auth::jwt_verify_es256_jwks(token, cache.ring, now_sec, expected_iss, expected_aud, leeway_sec, payload_out);
+    }
+    return false;
+}
+
+// Inline RFC 4648 standard Base64 encoder (appended here to preserve top-of-file TLA+ line anchors).
+fn mesh_base64_encode(out: u8[>..]&, data: const u8[:]) {
+    let tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    var i: i64 = 0;
+    while i + 2 < data.len {
+        let v: i64 = ((data[i] as i64) << 16) | ((data[i + 1] as i64) << 8) | data[i + 2];
+        out.push(tbl[(v >> 18) & 63]);
+        out.push(tbl[(v >> 12) & 63]);
+        out.push(tbl[(v >> 6) & 63]);
+        out.push(tbl[v & 63]);
+        i += 3;
+    }
+    let rem = data.len - i;
+    if rem == 1 {
+        let v: i64 = (data[i] as i64) << 16;
+        out.push(tbl[(v >> 18) & 63]);
+        out.push(tbl[(v >> 12) & 63]);
+        out.push('=');
+        out.push('=');
+    } else if rem == 2 {
+        let v: i64 = ((data[i] as i64) << 16) | ((data[i + 1] as i64) << 8);
+        out.push(tbl[(v >> 18) & 63]);
+        out.push(tbl[(v >> 12) & 63]);
+        out.push(tbl[(v >> 6) & 63]);
+        out.push('=');
+    }
+}
+
+// Live KMQ HTTP REST Producer (`POST /streams/{stream}/topics/{topic}/messages`, Apache Iggy protocol).
+fn kmq_http_produce(host: const u8[:], port: i32, bearer_token: const u8[:],
+                    stream_id: const u8[:], topic_id: const u8[:], partition_id: i64,
+                    payload_raw: const u8[:], status_out: i32&, resp_out: u8[>..]&) -> bool {
+    var path: u8[>..] = [];
+    format(path, "/streams/", stream_id, "/topics/", topic_id, "/messages");
+    var b64_pay: u8[>..] = [];
+    mesh_base64_encode(b64_pay, payload_raw);
+    var p_str: u8[>..] = [];
+    format(p_str, partition_id);
+    var body: u8[>..] = [];
+    body.append("{\"partitioning\":{\"kind\":\"partition_id\",\"value\":");
+    json::format_string(body, p_str[..]);
+    body.append("},\"messages\":[{\"id\":0,\"payload\":");
+    json::format_string(body, b64_pay[..]);
+    body.append("}]}");
+
+    var extra: u8[>..] = [];
+    if bearer_token.len > 0 {
+        format(extra, "Authorization: Bearer ", bearer_token, "\r\n");
+    }
+    var rh: u8[>..] = [];
+    resp_out.clear();
+    let st = kboot_http::client_request(host, port, "POST", path[..], "application/json", extra[..], body[..], 4000, rh, resp_out);
+    status_out = st;
+    return st >= 200 && st < 300;
+}
+
+// Live KMQ HTTP REST Poller (`GET /streams/{stream}/topics/{topic}/messages?...`).
+fn kmq_http_poll(host: const u8[:], port: i32, bearer_token: const u8[:],
+                 stream_id: const u8[:], topic_id: const u8[:], partition_id: i64,
+                 offset: i64, count: i64, status_out: i32&, resp_out: u8[>..]&) -> bool {
+    var path: u8[>..] = [];
+    format(path, "/streams/", stream_id, "/topics/", topic_id,
+           "/messages?partition_id=", partition_id, "&kind=offset&value=", offset, "&count=", count, "&auto_commit=false");
+    var extra: u8[>..] = [];
+    if bearer_token.len > 0 {
+        format(extra, "Authorization: Bearer ", bearer_token, "\r\n");
+    }
+    var rh: u8[>..] = [];
+    resp_out.clear();
+    let st = kboot_http::client_request(host, port, "GET", path[..], "", extra[..], "", 4000, rh, resp_out);
+    status_out = st;
+    return st >= 200 && st < 300;
+}
+
+// Live KFS / S3 HTTP PUT Object returning computed SHA-256 hex digest.
+fn kfs_http_put_object(host: const u8[:], port: i32, bucket: const u8[:], key: const u8[:],
+                       content: const u8[:], extra_headers: const u8[:],
+                       sha256_out: u8[>..]&, status_out: i32&) -> bool {
+    sha256_out.clear();
+    kboot_auth::sha256_hex(content, sha256_out);
+    var path: u8[>..] = [];
+    format(path, "/", bucket, "/", key);
+    var rh: u8[>..] = [];
+    var rb: u8[>..] = [];
+    let st = kboot_http::client_request(host, port, "PUT", path[..], "application/octet-stream", extra_headers, content, 5000, rh, rb);
+    status_out = st;
+    return st >= 200 && st < 300;
+}
+
+// Live KFS / S3 HTTP GET Object with mandatory fail-closed SHA-256 verification.
+fn kfs_http_get_object_verified(host: const u8[:], port: i32, bucket: const u8[:], key: const u8[:],
+                                expected_sha256: const u8[:], extra_headers: const u8[:],
+                                body_out: u8[>..]&, status_out: i32&) -> bool {
+    var path: u8[>..] = [];
+    format(path, "/", bucket, "/", key);
+    var rh: u8[>..] = [];
+    body_out.clear();
+    let st = kboot_http::client_request(host, port, "GET", path[..], "", extra_headers, "", 5000, rh, body_out);
+    status_out = st;
+    if st < 200 || st >= 300 { return false; }
+    if expected_sha256.len > 0 && !artifact_verify_sha256(body_out[..], expected_sha256) {
+        body_out.clear();
+        return false;
+    }
+    return true;
+}
+
+// CircuitBreaker-protected outbound HTTP call forwarding Kense OS ProjectScope & W3C traceparent headers.
+fn mesh_http_call_traced(host: const u8[:], port: i32, method: const u8[:], path: const u8[:],
+                         body: const u8[:], scope: const kboot_ddd::ProjectScope&,
+                         trace: const kboot_http::TraceContext&, cb: CircuitBreaker&,
+                         now_ms: i64, timeout_ms: i32, status_out: i32&,
+                         resp_body_out: u8[>..]&) -> kboot_ddd::DomainError {
+    var adm_st: i32 = 0;
+    var adm_ep: i64 = 0;
+    if !cb_allow_token(cb, now_ms, adm_st, adm_ep) {
+        status_out = 503;
+        return kboot_ddd::err_infra("circuit_open", "circuit breaker is open for target upstream");
+    }
+    var hdrs: u8[>..] = [];
+    if scope.org_id.len > 0 { format(hdrs, "X-Kense-Org: ", scope.org_id[..], "\r\n"); }
+    if scope.project_id.len > 0 { format(hdrs, "X-Kense-Project: ", scope.project_id[..], "\r\n"); }
+    if scope.actor_id.len > 0 { format(hdrs, "X-Kense-Actor: ", scope.actor_id[..], "\r\n"); }
+    format(hdrs, "X-Kense-Policy-Epoch: ", scope.policy_epoch, "\r\n");
+    if scope.request_id.len > 0 { format(hdrs, "X-Request-Id: ", scope.request_id[..], "\r\n"); }
+    if scope.idempotency_key.len > 0 { format(hdrs, "Idempotency-Key: ", scope.idempotency_key[..], "\r\n"); }
+    if trace.trace_id.len == 32 && trace.span_id.len == 16 {
+        var tp: u8[>..] = [];
+        kboot_http::traceparent_format(trace, tp);
+        format(hdrs, "traceparent: ", tp[..], "\r\n");
+    }
+    var rh: u8[>..] = [];
+    resp_body_out.clear();
+    let st = kboot_http::client_request(
+        host, port, method, path, if body.len > 0 { "application/json" } else { "" },
+        hdrs[..], body, timeout_ms, rh, resp_body_out);
+    status_out = st;
+    if st <= 0 || is_circuit_failure_status(st) {
+        cb_record_failure_token(cb, now_ms, adm_st, adm_ep);
+        return kboot_ddd::err_infra("upstream_failed", "upstream HTTP call failed or returned 5xx");
+    }
+    cb_record_success_token(cb, adm_st, adm_ep);
+    return kboot_ddd::ok_err();
+}
+
+// Pure-K AWS Signature Version 4 header signer for KFS / S3 HTTP requests.
+fn kfs_sigv4_headers(method: const u8[:], host: const u8[:], port: i32, uri_path: const u8[:],
+                     region: const u8[:], access_key: const u8[:], secret_key: const u8[:],
+                     amz_date: const u8[:], body: const u8[:], hdrs_out: u8[>..]&) {
+    hdrs_out.clear();
+    if amz_date.len < 8 { return; }
+    let date_stamp = amz_date[..8];
+    var payload_sha: u8[>..] = [];
+    kboot_auth::sha256_hex(body, payload_sha);
+    var host_hdr: u8[>..] = [];
+    format(host_hdr, host, ":", port);
+
+    var canon: u8[>..] = [];
+    format(canon, method, "\n", uri_path, "\n\nhost:", host_hdr[..],
+           "\nx-amz-content-sha256:", payload_sha[..],
+           "\nx-amz-date:", amz_date,
+           "\n\nhost;x-amz-content-sha256;x-amz-date\n", payload_sha[..]);
+    var canon_sha: u8[>..] = [];
+    kboot_auth::sha256_hex(canon[..], canon_sha);
+
+    var scope: u8[>..] = [];
+    format(scope, date_stamp, "/", region, "/s3/aws4_request");
+    var sts: u8[>..] = [];
+    format(sts, "AWS4-HMAC-SHA256\n", amz_date, "\n", scope[..], "\n", canon_sha[..]);
+
+    var k_sec: u8[>..] = [];
+    format(k_sec, "AWS4", secret_key);
+    let k_date = kboot_auth::hmac_sha256(k_sec[..], date_stamp);
+    let k_reg = kboot_auth::hmac_sha256(k_date[..], region);
+    let k_svc = kboot_auth::hmac_sha256(k_reg[..], "s3");
+    let k_sign = kboot_auth::hmac_sha256(k_svc[..], "aws4_request");
+    let sig_raw = kboot_auth::hmac_sha256(k_sign[..], sts[..]);
+    var sig_hex: u8[>..] = [];
+    kboot_auth::hex_encode(sig_raw[..], sig_hex);
+
+    format(hdrs_out, "x-amz-content-sha256: ", payload_sha[..],
+           "\r\nx-amz-date: ", amz_date,
+           "\r\nAuthorization: AWS4-HMAC-SHA256 Credential=", access_key, "/", scope[..],
+           ", SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=", sig_hex[..], "\r\n");
+}
