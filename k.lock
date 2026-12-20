@@ -4,8 +4,8 @@ path	kboot_ddd	../kboot-ddd	0.5.0		41ef912613abd9d3c892e352e48cf0e0fab65398c3fb1
 path	kboot_config	../kboot-config	0.5.0		97005079d9d46532d31208ec2d4a6b9964776a759745ea2e9733ec16b6d0be83	
 path	kboot_auth	../kboot-auth	0.5.0		d679380610536ae2cd06ea5c2369299c1a16cdaa539d520c74f317be6427a6da	
 path	kboot_validation	../kboot-validation	0.5.0		7748b3f78bf509a3fca17fc9033f4e64778355b9981c45182013e145cdf6f094	
-path	kboot_http	../kboot-http	0.5.0		5250f4957c042f4f8be0bb2656b0c510db046136ad0da7767b6c454c2681789c	
-path	kboot_orm	../kboot-orm	0.5.0		fdf50d5c73ccffb8d2f31d0c5c42296b850ca3eab7df3a04f466ca15c8f86583	
+path	kboot_http	../kboot-http	0.5.0		33af00b00ee111ed79b643683a14f998edba6997e9430051c81aa9af293089f8	
+path	kboot_orm	../kboot-orm	0.5.0		9855b1e61f8b25f0341e7dfe532aefa82fae1aacc08a77f3827e348d19b88782	
 edge	0	1	run	
 edge	0	2	run	
 edge	0	3	run	
@@ -18,4 +18,4 @@ edge	5	1	run
 edge	5	2	run	
 edge	5	4	run	
 edge	6	1	run	
-checksum	007c3ca6a9ff1d3cad4e2e919add41fd9d46a71a3d6a45df69622d7bfe82d8a5
+checksum	a5baec2518202b2941025d0d3a7dd1cd8be7b24cad6c7b505638817513780b6d

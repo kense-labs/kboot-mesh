@@ -1556,3 +1556,342 @@ fn llm_chat_stream_sse<OnToken>(host: const u8[:], port: i32, path: const u8[:],
         }
     };
 }
+
+// ---------------------------------------------------------------------------
+// Async-First Mesh RPC, Cancel-Safe CircuitBreaker, Async OTLP/KMQ/KFS/LLM
+// (Formally verified by specs/tla/AsyncFanoutTimeout.tla)
+// ---------------------------------------------------------------------------
+
+// Format ProjectScope + W3C traceparent headers for `mesh_http_call_traced_async`.
+fn mesh_format_traced_headers(scope: const kboot_ddd::ProjectScope&, trace: const kboot_http::TraceContext&, hdrs: u8[>..]&) {
+    hdrs.clear();
+    if scope.org_id.len > 0 { format(hdrs, "X-Kense-Org: ", scope.org_id[..], "\r\n"); }
+    if scope.project_id.len > 0 { format(hdrs, "X-Kense-Project: ", scope.project_id[..], "\r\n"); }
+    if scope.actor_id.len > 0 { format(hdrs, "X-Kense-Actor: ", scope.actor_id[..], "\r\n"); }
+    format(hdrs, "X-Kense-Policy-Epoch: ", scope.policy_epoch, "\r\n");
+    if scope.request_id.len > 0 { format(hdrs, "X-Request-Id: ", scope.request_id[..], "\r\n"); }
+    if scope.idempotency_key.len > 0 { format(hdrs, "Idempotency-Key: ", scope.idempotency_key[..], "\r\n"); }
+    if trace.trace_id.len == 32 && trace.span_id.len == 16 {
+        var tp: u8[>..] = [];
+        kboot_http::traceparent_format(trace, tp);
+        format(hdrs, "traceparent: ", tp[..], "\r\n");
+    }
+}
+
+// Non-blocking CircuitBreaker-protected outbound HTTP call forwarding pre-formatted headers.
+// Cancel-safe: if cancelled mid-await (e.g. by `tasks::timeout` or `tasks::race`), the `defer` handler
+// guarantees the HalfOpen probe slot is released and failure is recorded so the breaker never deadlocks!
+async fn mesh_http_call_traced_async(host: const u8[:], port: i32, method: const u8[:], path: const u8[:],
+                                     body: const u8[:], traced_headers: const u8[:], cb: CircuitBreaker&,
+                                     now_ms: i64, timeout_ms: i32, resp_body_out: u8[>..]&) -> i32 {
+    var adm_st: i32 = 0;
+    var adm_ep: i64 = 0;
+    if !cb_allow_token(cb, now_ms, adm_st, adm_ep) {
+        return 503;
+    }
+    var cb_settled = false;
+    defer {
+        if !cb_settled {
+            cb_record_failure_token(cb, now_ms, adm_st, adm_ep);
+        }
+    };
+
+    var rh: u8[>..] = [];
+    var rb: u8[>..] = [];
+    let st = await kboot_http::client_request_async(
+        host, port, method, path, if body.len > 0 { "application/json" } else { "" },
+        traced_headers, body, timeout_ms, rh, rb);
+    resp_body_out.clear();
+    resp_body_out.append(rb[..]);
+    cb_settled = true;
+    if st <= 0 || is_circuit_failure_status(st) {
+        cb_record_failure_token(cb, now_ms, adm_st, adm_ep);
+    } else {
+        cb_record_success_token(cb, adm_st, adm_ep);
+    }
+    return st;
+}
+
+async fn otlp_send_payload_http_async(payload: const u8[:], host: const u8[:], port: i32,
+                                      path: const u8[:] = "/v1/traces", timeout_ms: i32 = 3000) -> i32 {
+    if payload.len == 0 { return 200; }
+    var rh: u8[>..] = []; var rb: u8[>..] = [];
+    return await kboot_http::client_request_async(host, port, "POST", path, "application/json", "", payload, timeout_ms, rh, rb);
+}
+
+async fn kmq_http_produce_async(host: const u8[:], port: i32, bearer_token: const u8[:],
+                                stream_id: const u8[:], topic_id: const u8[:], partition_id: i64,
+                                payload_raw: const u8[:], status_out: i32&, resp_out: u8[>..]&) -> bool {
+    var path: u8[>..] = [];
+    format(path, "/streams/", stream_id, "/topics/", topic_id, "/messages");
+    var b64_pay: u8[>..] = [];
+    mesh_base64_encode(b64_pay, payload_raw);
+    var p_str: u8[>..] = [];
+    format(p_str, partition_id);
+    var body: u8[>..] = [];
+    body.append("{\"partitioning\":{\"kind\":\"partition_id\",\"value\":");
+    json::format_string(body, p_str[..]);
+    body.append("},\"messages\":[{\"id\":0,\"payload\":");
+    json::format_string(body, b64_pay[..]);
+    body.append("}]}");
+    var extra: u8[>..] = [];
+    if bearer_token.len > 0 { format(extra, "Authorization: Bearer ", bearer_token, "\r\n"); }
+    var rh: u8[>..] = [];
+    var rb: u8[>..] = [];
+    let st = await kboot_http::client_request_async(host, port, "POST", path[..], "application/json", extra[..], body[..], 4000, rh, rb);
+    resp_out.clear();
+    resp_out.append(rb[..]);
+    status_out = st;
+    return st >= 200 && st < 300;
+}
+
+async fn kmq_http_poll_async(host: const u8[:], port: i32, bearer_token: const u8[:],
+                             stream_id: const u8[:], topic_id: const u8[:], partition_id: i64,
+                             offset: i64, count: i64, status_out: i32&, resp_out: u8[>..]&) -> bool {
+    var path: u8[>..] = [];
+    format(path, "/streams/", stream_id, "/topics/", topic_id,
+           "/messages?partition_id=", partition_id, "&kind=offset&value=", offset, "&count=", count, "&auto_commit=false");
+    var extra: u8[>..] = [];
+    if bearer_token.len > 0 { format(extra, "Authorization: Bearer ", bearer_token, "\r\n"); }
+    var rh: u8[>..] = [];
+    var rb: u8[>..] = [];
+    let st = await kboot_http::client_request_async(host, port, "GET", path[..], "", extra[..], "", 4000, rh, rb);
+    resp_out.clear();
+    resp_out.append(rb[..]);
+    status_out = st;
+    return st >= 200 && st < 300;
+}
+
+async fn kfs_http_put_object_async(host: const u8[:], port: i32, bucket: const u8[:], key: const u8[:],
+                                   content: const u8[:], extra_headers: const u8[:],
+                                   sha256_out: u8[>..]&, status_out: i32&) -> bool {
+    var sha: u8[>..] = [];
+    kboot_auth::sha256_hex(content, sha);
+    var path: u8[>..] = [];
+    format(path, "/", bucket, "/", key);
+    var rh: u8[>..] = []; var rb: u8[>..] = [];
+    let st = await kboot_http::client_request_async(host, port, "PUT", path[..], "application/octet-stream", extra_headers, content, 5000, rh, rb);
+    sha256_out.clear();
+    sha256_out.append(sha[..]);
+    status_out = st;
+    return st >= 200 && st < 300;
+}
+
+async fn kfs_http_get_object_verified_async(host: const u8[:], port: i32, bucket: const u8[:], key: const u8[:],
+                                            expected_sha256: const u8[:], extra_headers: const u8[:],
+                                            body_out: u8[>..]&, status_out: i32&) -> bool {
+    var path: u8[>..] = [];
+    format(path, "/", bucket, "/", key);
+    var rh: u8[>..] = [];
+    var rb: u8[>..] = [];
+    let st = await kboot_http::client_request_async(host, port, "GET", path[..], "", extra_headers, "", 5000, rh, rb);
+    status_out = st;
+    if st < 200 || st >= 300 {
+        body_out.clear();
+        return false;
+    }
+    if expected_sha256.len > 0 && !artifact_verify_sha256(rb[..], expected_sha256) {
+        body_out.clear();
+        return false;
+    }
+    body_out.clear();
+    body_out.append(rb[..]);
+    return true;
+}
+
+fn llm_extract_sse_delta(data: const u8[:], tok_out: u8[>..]&) -> bool {
+    tok_out.clear();
+    var r = json::reader(data);
+    var sbuf: u8[>..] = [];
+    json::each_member(r) { k =>
+        if k == "choices" {
+            json::each_element(r) {
+                json::each_member(r) { ck =>
+                    if ck == "delta" {
+                        json::each_member(r) { dk =>
+                            if dk == "content" && json::peek(r) == '"' {
+                                tok_out.append(json::read_string(r, sbuf));
+                            } else { json::skip(r); }
+                        }
+                    } else { json::skip(r); }
+                }
+            }
+        } else { json::skip(r); }
+    }
+    let _ = json::finish(r);
+    return tok_out.len > 0;
+}
+
+// Non-blocking cancellable OpenAI/Gemini SSE streaming LLM client.
+// Set `max_tokens_stop > 0` to cancel cleanly mid-stream after N SSE chunks (0 = stream until `[DONE]`).
+async fn llm_chat_stream_sse_async(host: const u8[:], port: i32, path: const u8[:], api_key: const u8[:],
+                                   model: const u8[:], system_prompt: const u8[:], user_prompt: const u8[:],
+                                   max_tokens: i64, max_tokens_stop: i64, status_out: i32&,
+                                   text_out: u8[>..]&, tokens_seen_out: i64&) -> bool {
+    var body: u8[>..] = [];
+    body.append("{\"model\":"); json::format_string(body, model);
+    body.append(",\"stream\":true");
+    if max_tokens > 0 { body.append(",\"max_tokens\":"); format(body, max_tokens); }
+    body.append(",\"messages\":[");
+    if system_prompt.len > 0 {
+        body.append("{\"role\":\"system\",\"content\":"); json::format_string(body, system_prompt); body.append("},");
+    }
+    body.append("{\"role\":\"user\",\"content\":"); json::format_string(body, user_prompt); body.append("}]}");
+    var extra: u8[>..] = [];
+    if api_key.len > 0 { format(extra, "Authorization: Bearer ", api_key, "\r\n"); }
+
+    var frames: u8[>..] = [];
+    var fcnt: i64 = 0;
+    let ok = await kboot_http::http_post_sse_stream_async(
+        host, port, path, extra[..], body[..], 15000, max_tokens_stop, status_out, frames, fcnt);
+    text_out.clear();
+    tokens_seen_out = 0;
+    if !ok { return false; }
+
+    var pos: i64 = 0;
+    while pos < frames.len {
+        let nl = find(frames[pos..], "\n");
+        let end = if nl < 0 { frames.len } else { pos + nl };
+        var tok: u8[>..] = [];
+        if llm_extract_sse_delta(frames[pos..end], tok) {
+            tokens_seen_out += 1;
+            text_out.append(tok[..]);
+        }
+        if nl < 0 { break; }
+        pos = end + 1;
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Disposable, Combinator-Ready CircuitBreakerHandle (`using var cb = cb_handle_new(...)`)
+// Heap-backed `u64` handle: zero borrowed inputs, safe across `tasks::join2` & `tasks::timeout`!
+// Layout (11 x i64 = 88 bytes):
+//   0: state, 1: failure_count, 2: failure_threshold, 3: open_until_ms, 4: reset_timeout_ms,
+//   5: half_open_in_flight, 6: half_open_max_probes, 7: half_open_successes,
+//   8: success_threshold, 9: half_open_epoch, 10: closed_epoch
+// ---------------------------------------------------------------------------
+
+struct CircuitBreakerHandle {
+    ptr: u64 = 0,
+}
+
+fn cb_handle_new(failure_threshold: i64 = 5, reset_timeout_ms: i64 = 10000,
+                 half_open_max_probes: i64 = 1, success_threshold: i64 = 2) -> CircuitBreakerHandle {
+    let p = ffi::alloc(96);
+    if p == 0 { return CircuitBreakerHandle { ptr: 0 }; }
+    ffi::store_i64(p + 0, CB_CLOSED);
+    ffi::store_i64(p + 8, 0);
+    ffi::store_i64(p + 16, if failure_threshold > 0 { failure_threshold } else { 5 });
+    ffi::store_i64(p + 24, 0);
+    ffi::store_i64(p + 32, if reset_timeout_ms > 0 { reset_timeout_ms } else { 10000 });
+    ffi::store_i64(p + 40, 0);
+    ffi::store_i64(p + 48, if half_open_max_probes > 0 { half_open_max_probes } else { 1 });
+    ffi::store_i64(p + 56, 0);
+    ffi::store_i64(p + 64, if success_threshold > 0 { success_threshold } else { 2 });
+    ffi::store_i64(p + 72, 0);
+    ffi::store_i64(p + 80, 1);
+    ffi::atomic_store_i64(p + 88, 0);
+    return CircuitBreakerHandle { ptr: p };
+}
+
+fn cb_handle_lock(h: CircuitBreakerHandle) {
+    while !ffi::atomic_cas_i64(h.ptr + 88, 0, 1) {}
+}
+
+fn cb_handle_unlock(h: CircuitBreakerHandle) {
+    ffi::atomic_store_i64(h.ptr + 88, 0);
+}
+
+fn dispose(h: CircuitBreakerHandle&) {
+    if h.ptr != 0 {
+        ffi::free(h.ptr);
+        h.ptr = 0;
+    }
+}
+
+fn cb_handle_load(h: CircuitBreakerHandle) -> CircuitBreaker {
+    if h.ptr == 0 { return CircuitBreaker { .. }; }
+    return CircuitBreaker {
+        state: ffi::load_i64(h.ptr + 0) as! i32,
+        failure_count: ffi::load_i64(h.ptr + 8),
+        failure_threshold: ffi::load_i64(h.ptr + 16),
+        open_until_ms: ffi::load_i64(h.ptr + 24),
+        reset_timeout_ms: ffi::load_i64(h.ptr + 32),
+        half_open_in_flight: ffi::load_i64(h.ptr + 40),
+        half_open_max_probes: ffi::load_i64(h.ptr + 48),
+        half_open_successes: ffi::load_i64(h.ptr + 56),
+        success_threshold: ffi::load_i64(h.ptr + 64),
+        half_open_epoch: ffi::load_i64(h.ptr + 72),
+        closed_epoch: ffi::load_i64(h.ptr + 80),
+    };
+}
+
+fn cb_handle_store(h: CircuitBreakerHandle, cb: const CircuitBreaker&) {
+    if h.ptr == 0 { return; }
+    ffi::store_i64(h.ptr + 0, cb.state);
+    ffi::store_i64(h.ptr + 8, cb.failure_count);
+    ffi::store_i64(h.ptr + 16, cb.failure_threshold);
+    ffi::store_i64(h.ptr + 24, cb.open_until_ms);
+    ffi::store_i64(h.ptr + 32, cb.reset_timeout_ms);
+    ffi::store_i64(h.ptr + 40, cb.half_open_in_flight);
+    ffi::store_i64(h.ptr + 48, cb.half_open_max_probes);
+    ffi::store_i64(h.ptr + 56, cb.half_open_successes);
+    ffi::store_i64(h.ptr + 64, cb.success_threshold);
+    ffi::store_i64(h.ptr + 72, cb.half_open_epoch);
+    ffi::store_i64(h.ptr + 80, cb.closed_epoch);
+}
+
+fn cb_handle_allow(h: CircuitBreakerHandle, now_ms: i64, adm_st_out: i32&, adm_ep_out: i64&) -> bool {
+    if h.ptr == 0 { adm_st_out = CB_CLOSED; adm_ep_out = 0; return true; }
+    cb_handle_lock(h);
+    var cb = cb_handle_load(h);
+    let ok = cb_allow_token(cb, now_ms, adm_st_out, adm_ep_out);
+    cb_handle_store(h, cb);
+    cb_handle_unlock(h);
+    return ok;
+}
+
+fn cb_handle_record_success(h: CircuitBreakerHandle, adm_st: i32, adm_ep: i64) {
+    if h.ptr == 0 { return; }
+    cb_handle_lock(h);
+    var cb = cb_handle_load(h);
+    cb_record_success_token(cb, adm_st, adm_ep);
+    cb_handle_store(h, cb);
+    cb_handle_unlock(h);
+}
+
+fn cb_handle_record_failure(h: CircuitBreakerHandle, now_ms: i64, adm_st: i32, adm_ep: i64) {
+    if h.ptr == 0 { return; }
+    cb_handle_lock(h);
+    var cb = cb_handle_load(h);
+    cb_record_failure_token(cb, now_ms, adm_st, adm_ep);
+    cb_handle_store(h, cb);
+    cb_handle_unlock(h);
+}
+
+// Combinator-ready, cancel-safe async Mesh HTTP RPC (directly usable inside `tasks::timeout` & `tasks::join2`!).
+// Guaranteed by `defer` + `using var sock`: cancelling mid-await releases the HalfOpen probe slot and closes the socket!
+async fn mesh_call_async(call: kboot_http::AsyncHttpCall, cb: CircuitBreakerHandle, now_ms: i64) -> kboot_http::AsyncResponse {
+    var adm_st: i32 = 0;
+    var adm_ep: i64 = 0;
+    if !cb_handle_allow(cb, now_ms, adm_st, adm_ep) {
+        var r503 = kboot_http::AsyncResponse { status: 503, .. };
+        kboot_http::async_resp_json(r503, 503, "{\"error\":\"circuit_open\"}");
+        return r503;
+    }
+    var cb_settled = false;
+    defer {
+        if !cb_settled {
+            cb_handle_record_failure(cb, now_ms, adm_st, adm_ep);
+        }
+    };
+    let resp = await kboot_http::client_call_async(call);
+    cb_settled = true;
+    if resp.status <= 0 || is_circuit_failure_status(resp.status) {
+        cb_handle_record_failure(cb, now_ms, adm_st, adm_ep);
+    } else {
+        cb_handle_record_success(cb, adm_st, adm_ep);
+    }
+    return resp;
+}
