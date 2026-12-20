@@ -1,21 +1,21 @@
 KLOCK	1
-project	kboot_mesh	.	0.6.0	1b412f2940a82e83264d92862bd41c2eaad9968029b23874e78dcc3bf7808902
-path	kboot_ddd	../kboot-ddd	0.5.0		41ef912613abd9d3c892e352e48cf0e0fab65398c3fb1cdb5106e6e99270c72a	
-path	kboot_config	../kboot-config	0.5.0		97005079d9d46532d31208ec2d4a6b9964776a759745ea2e9733ec16b6d0be83	
-path	kboot_auth	../kboot-auth	0.5.0		d679380610536ae2cd06ea5c2369299c1a16cdaa539d520c74f317be6427a6da	
-path	kboot_validation	../kboot-validation	0.5.0		7748b3f78bf509a3fca17fc9033f4e64778355b9981c45182013e145cdf6f094	
-path	kboot_http	../kboot-http	0.5.0		2613121b182dbc02cdde08b27d78a57e84f2ff263628c41e0365b29f87903481	
-path	kboot_orm	../kboot-orm	0.5.0		df66211e70194666cecaef57a0afc20286f4455ca5537c07baa282065b5c5ae4	
-edge	0	1	run	
-edge	0	2	run	
-edge	0	3	run	
-edge	0	4	run	
-edge	0	5	run	
-edge	0	6	run	
-edge	3	1	run	
-edge	4	1	run	
-edge	5	1	run	
-edge	5	2	run	
-edge	5	4	run	
-edge	6	1	run	
-checksum	442332130ec3bd3c3595be68db66f5295975a50e36bd534179323495b9a61235
+project	kboot_mesh	.	0.6.0	40375edd70a4f36a386386bcd63f5714e036f708d4e8d93a259f2dec90ef3008
+git	kboot_ddd	https://github.com/kense-labs/kboot-ddd	0.5.0	b1b50ef92a05d0c3702945b229e84e00229702ce	41ef912613abd9d3c892e352e48cf0e0fab65398c3fb1cdb5106e6e99270c72a	main
+git	kboot_config	https://github.com/kense-labs/kboot-config	0.5.0	f5ab0a59baf3d2b2846c0ca32fae45ec104278c2	97005079d9d46532d31208ec2d4a6b9964776a759745ea2e9733ec16b6d0be83	main
+git	kboot_auth	https://github.com/kense-labs/kboot-auth	0.5.0	11191c7d156b3b063a9b1dd0163608f69ef816eb	eb2e86e7a5c9fa8844dbd2f5b3599ab0edda363a6af8a7e44a742b71a361c908	main
+git	kboot_validation	https://github.com/kense-labs/kboot-validation	0.5.0	4c4a7ae403afe0f5b1d9224e61b7be1416b31718	8e7c39028277a3ad82b6014733e1477f8279e172d1f7a292c7f51b902487d61e	main
+git	kboot_http	https://github.com/kense-labs/kboot-http	0.5.0	b18bfb7c92bbe545d861d6749ed2c685851a320b	60aa540dc3aa4d7710532f82ac0207a9a415251119ba04f02ad0aa484c8fb093	main
+git	kboot_orm	https://github.com/kense-labs/kboot-orm	0.5.0	38c6f892a331b95fb054210ca9820974edec7ea1	10a8f6398f44e0415d8f11eca483900d502ba36f6a960fc4417130ab05de0c68	main
+edge	0	1	run	main
+edge	0	2	run	main
+edge	0	3	run	main
+edge	0	4	run	main
+edge	0	5	run	main
+edge	0	6	run	main
+edge	3	1	run	main
+edge	4	1	run	main
+edge	5	1	run	main
+edge	5	2	run	main
+edge	5	4	run	main
+edge	6	1	run	main
+checksum	5c5074334ae6c63a2b68e9901e095bbe1253187ddd3f64a168fc5349c18842c0

@@ -7,12 +7,12 @@ package {
 }
 toolchain { version = ">=0.8.3" }
 dependencies {
-    kboot_ddd = { path = "../kboot-ddd" }
-    kboot_config = { path = "../kboot-config" }
-    kboot_auth = { path = "../kboot-auth" }
-    kboot_validation = { path = "../kboot-validation" }
-    kboot_http = { path = "../kboot-http" }
-    kboot_orm = { path = "../kboot-orm" }
+    kboot_ddd = { git = "kense-labs/kboot-ddd" ref = "main" }
+    kboot_config = { git = "kense-labs/kboot-config" ref = "main" }
+    kboot_auth = { git = "kense-labs/kboot-auth" ref = "main" }
+    kboot_validation = { git = "kense-labs/kboot-validation" ref = "main" }
+    kboot_http = { git = "kense-labs/kboot-http" ref = "main" }
+    kboot_orm = { git = "kense-labs/kboot-orm" ref = "main" }
 }
 dev_dependencies {}
 build { entry = "kboot_mesh.k" output = "build" }
