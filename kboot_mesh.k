@@ -1895,3 +1895,136 @@ async fn mesh_call_async(call: kboot_http::AsyncHttpCall, cb: CircuitBreakerHand
     }
     return resp;
 }
+
+// Async-First JWKS Remote Fetch, SMTP Client, HMAC Webhook Dispatcher & Outbox Relay
+
+async fn jwks_remote_fetch_async(host: const u8[:], port: i32, path: const u8[:],
+                                 timeout_ms: i32, jwks_json_out: u8[>..]&) -> bool {
+    var rh: u8[>..] = [];
+    var rb: u8[>..] = [];
+    let st = await kboot_http::client_request_async(host, port, "GET", path, "", "", "", timeout_ms, rh, rb);
+    jwks_json_out.clear();
+    if st < 200 || st >= 300 || rb.len == 0 { return false; }
+    jwks_json_out.append(rb[..]);
+    return true;
+}
+
+async fn smtp_read_code_async(sock: i64, timeout_ms: i32) -> i32 {
+    var buf: u8[>..] = [];
+    let n = await kboot_http::tcp_read_async(sock, buf, 1024, timeout_ms);
+    if n < 3 { return -1; }
+    let code, ok = parse_int(buf[..3], 10);
+    return if ok { code as! i32 } else { -1 };
+}
+
+// Non-blocking cancellable Pure-K RFC 5321 SMTP client using `using var sock = await tcp_socket_connect_async(...)`.
+async fn smtp_send_plain_async(host: const u8[:], port: i32, mail_from: const u8[:], rcpt_to: const u8[:],
+                               subject: const u8[:], body: const u8[:], timeout_ms: i32,
+                               smtp_code_out: i32&) -> i32 {
+    smtp_code_out = 0;
+    if host.len == 0 || mail_from.len == 0 || rcpt_to.len == 0 ||
+       find(mail_from, "\r") >= 0 || find(mail_from, "\n") >= 0 ||
+       find(rcpt_to, "\r") >= 0 || find(rcpt_to, "\n") >= 0 ||
+       find(subject, "\r") >= 0 || find(subject, "\n") >= 0 {
+        return NOTIFY_PERM_BOUNCE;
+    }
+    using var sock = await kboot_http::tcp_socket_connect_async(host, port, timeout_ms);
+    if !kboot_http::tcp_socket_valid(sock) { smtp_code_out = -1; return NOTIFY_RETRYABLE; }
+
+    let c0 = await smtp_read_code_async(sock.fd, timeout_ms);
+    smtp_code_out = c0;
+    if c0 != 220 { return if c0 >= 500 { NOTIFY_PERM_BOUNCE } else { NOTIFY_RETRYABLE }; }
+
+    if (await kboot_http::tcp_write_async(sock.fd, "EHLO kboot.local\r\n", timeout_ms)) <= 0 { return NOTIFY_RETRYABLE; }
+    let c1 = await smtp_read_code_async(sock.fd, timeout_ms); smtp_code_out = c1;
+    if c1 < 200 || c1 >= 300 { return if c1 >= 500 { NOTIFY_PERM_BOUNCE } else { NOTIFY_RETRYABLE }; }
+
+    var cmd: u8[>..] = [];
+    format(cmd, "MAIL FROM:<", mail_from, ">\r\n");
+    if (await kboot_http::tcp_write_async(sock.fd, cmd[..], timeout_ms)) != cmd.len { return NOTIFY_RETRYABLE; }
+    let c2 = await smtp_read_code_async(sock.fd, timeout_ms); smtp_code_out = c2;
+    if c2 < 200 || c2 >= 300 { return if c2 >= 500 { NOTIFY_PERM_BOUNCE } else { NOTIFY_RETRYABLE }; }
+
+    cmd.clear(); format(cmd, "RCPT TO:<", rcpt_to, ">\r\n");
+    if (await kboot_http::tcp_write_async(sock.fd, cmd[..], timeout_ms)) != cmd.len { return NOTIFY_RETRYABLE; }
+    let c3 = await smtp_read_code_async(sock.fd, timeout_ms); smtp_code_out = c3;
+    if c3 < 200 || c3 >= 300 { return if c3 >= 500 { NOTIFY_PERM_BOUNCE } else { NOTIFY_RETRYABLE }; }
+
+    if (await kboot_http::tcp_write_async(sock.fd, "DATA\r\n", timeout_ms)) != 6 { return NOTIFY_RETRYABLE; }
+    let c4 = await smtp_read_code_async(sock.fd, timeout_ms); smtp_code_out = c4;
+    if c4 != 354 { return if c4 >= 500 { NOTIFY_PERM_BOUNCE } else { NOTIFY_RETRYABLE }; }
+
+    var msg: u8[>..] = [];
+    format(msg, "From: <", mail_from, ">\r\nTo: <", rcpt_to, ">\r\nSubject: ", subject,
+           "\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n", body, "\r\n.\r\n");
+    if (await kboot_http::tcp_write_async(sock.fd, msg[..], timeout_ms)) != msg.len { return NOTIFY_RETRYABLE; }
+    let c5 = await smtp_read_code_async(sock.fd, timeout_ms); smtp_code_out = c5;
+    let _ = await kboot_http::tcp_write_async(sock.fd, "QUIT\r\n", timeout_ms);
+    if c5 >= 200 && c5 < 300 { return NOTIFY_DELIVERED; }
+    return if c5 >= 500 { NOTIFY_PERM_BOUNCE } else { NOTIFY_RETRYABLE };
+}
+
+// Non-blocking HMAC-signed external webhook dispatcher with cooperative `await delay_ms` backoff.
+async fn notify_dispatch_webhook_async(host: const u8[:], port: i32, path: const u8[:],
+                                       payload_json: const u8[:], hmac_secret: const u8[:],
+                                       max_attempts: i32, backoff_ms: i64,
+                                       attempts_out: i32&, status_out: i32&) -> i32 {
+    attempts_out = 0; status_out = 0;
+    let lim = if max_attempts < 1 { 1 } else if max_attempts > 5 { 5 } else { max_attempts };
+    var extra: u8[>..] = [];
+    if hmac_secret.len > 0 {
+        var sig: u8[>..] = [];
+        kboot_auth::hmac_sha256_hex(hmac_secret, payload_json, sig);
+        format(extra, "X-Kboot-Signature: sha256=", sig[..], "\r\n");
+    }
+    var rh: u8[>..] = []; var rb: u8[>..] = [];
+    var delay = if backoff_ms > 0 { backoff_ms } else { 10 };
+    for i in lim {
+        attempts_out += 1;
+        let st = await kboot_http::client_request_async(host, port, "POST", path, "application/json", extra[..], payload_json, 3000, rh, rb);
+        status_out = st;
+        let cls = notify_classify_delivery(st);
+        if cls != NOTIFY_RETRYABLE { return cls; }
+        if i + 1 < lim {
+            let _ = await delay_ms(delay);
+            delay = delay * 2;
+        }
+    }
+    return NOTIFY_RETRYABLE;
+}
+
+// Async-first Outbox -> HTTP Webhook relay with cancel-safe CircuitBreakerHandle & lease-fenced publish.
+// Returns 1 if published, 0 if none pending, -1 on delivery failure.
+async fn mesh_relay_outbox_once_async(db: kboot_orm::Db, host: const u8[:], port: i32, webhook_path: const u8[:],
+                                      webhook_secret: const u8[:], cb: CircuitBreakerHandle,
+                                      now_ms: i64, lease_ms: i64, max_attempts: i64) -> i32 {
+    if webhook_secret.len == 0 { return -1; }
+    var ev = kboot_orm::ClaimedOutboxEvent { .. };
+    var payload: u8[>..] = [];
+    let claimed, cerr = kboot_orm::outbox_claim_next_bounded(db, now_ms, lease_ms, max_attempts, ev, payload);
+    if kboot_ddd::is_err(cerr) { return -1; }
+    if !claimed { return 0; }
+    if payload.len > 0 && !kboot_ddd::is_valid_json_value(payload[..]) {
+        let _, _ = kboot_orm::outbox_mark_failed(db, ev, 1, now_ms, 0);
+        return -1;
+    }
+    let eff_payload = if payload.len > 0 { payload[..] } else { "{}" };
+    var sig: u8[>..] = [];
+    webhook_sign(ev.event_id[..], eff_payload, webhook_secret, sig);
+    var env_body: u8[>..] = [];
+    env_body.append("{\"event_id\":"); json::format_string(env_body, ev.event_id[..]);
+    env_body.append(",\"event_type\":"); json::format_string(env_body, ev.event_type[..]);
+    env_body.append(",\"signature\":"); json::format_string(env_body, sig[..]);
+    env_body.append(",\"payload\":"); env_body.append(eff_payload);
+    env_body.push('}');
+
+    let call = kboot_http::async_http_call(host, port, "POST", webhook_path, "application/json", "", env_body[..], 3000);
+    let resp = await mesh_call_async(call, cb, now_ms);
+    if resp.status >= 200 && resp.status < 300 {
+        let marked, perr = kboot_orm::outbox_mark_published(db, ev);
+        if !kboot_ddd::is_err(perr) && marked { return 1; }
+        return -1;
+    }
+    let _, _ = kboot_orm::outbox_mark_failed(db, ev, max_attempts, now_ms, 1000);
+    return -1;
+}
