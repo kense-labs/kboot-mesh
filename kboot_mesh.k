@@ -1239,3 +1239,175 @@ fn kfs_sigv4_headers(method: const u8[:], host: const u8[:], port: i32, uri_path
            "\r\nAuthorization: AWS4-HMAC-SHA256 Credential=", access_key, "/", scope[..],
            ", SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=", sig_hex[..], "\r\n");
 }
+
+// ---------------------------------------------------------------------------
+// Live OTLP/HTTP Batch Exporter, Pure-K AI/LLM OpenAI-Compatible Client & RAG
+// ---------------------------------------------------------------------------
+
+// Flush all buffered OTLP spans to an OpenTelemetry Collector / KObserve HTTP `/v1/traces` endpoint.
+// Clears the batch ONLY on a 2xx acknowledgement so transient collector outages never drop spans silently.
+fn otlp_batch_flush_http(b: kboot_config::OtlpBatcher&, host: const u8[:], port: i32,
+                         path: const u8[:] = "/v1/traces", timeout_ms: i32 = 3000) -> i32 {
+    if b.spans.len == 0 { return 200; }
+    var payload: u8[>..] = [];
+    let _ = kboot_config::otlp_batch_render_json(b, payload);
+    var rh: u8[>..] = []; var rb: u8[>..] = [];
+    let st = kboot_http::client_request(host, port, "POST", path, "application/json", "", payload[..], timeout_ms, rh, rb);
+    if st >= 200 && st < 300 {
+        kboot_config::otlp_batch_clear(b);
+    }
+    return st;
+}
+
+struct LlmChatRequest {
+    model: u8[..63] = "gemini-2.5-flash",
+    system_prompt: u8[..511] = "",
+    user_prompt: u8[..1023] = "",
+    max_tokens: i64 = 512,
+    tool_name: u8[..63] = "",
+    tool_desc: u8[..255] = "",
+}
+
+root struct LlmChatResponse {
+    status: i32 = 0,
+    content: u8[>..] = [],
+    tool_call_name: u8[..63] = "",
+    tool_call_args: u8[>..] = [],
+    prompt_tokens: i64 = 0,
+    completion_tokens: i64 = 0,
+    total_tokens: i64 = 0,
+}
+
+// Call any OpenAI-compatible Chat Completions endpoint (OpenAI, Gemini OpenAI-compat, vLLM, Ollama)
+// supporting optional function/tool calling and structured token usage extraction.
+fn llm_chat_openai_compat(host: const u8[:], port: i32, path: const u8[:], api_key: const u8[:],
+                          req: const LlmChatRequest&, resp: LlmChatResponse&, timeout_ms: i32 = 15000) -> bool {
+    resp.status = 0;
+    resp.content.clear();
+    resp.tool_call_name = "";
+    resp.tool_call_args.clear();
+    resp.prompt_tokens = 0;
+    resp.completion_tokens = 0;
+    resp.total_tokens = 0;
+    var body: u8[>..] = [];
+    body.append("{\"model\":"); json::format_string(body, req.model[..]);
+    if req.max_tokens > 0 { body.append(",\"max_tokens\":"); format(body, req.max_tokens); }
+    body.append(",\"messages\":[");
+    var mcnt: i32 = 0;
+    if req.system_prompt.len > 0 {
+        body.append("{\"role\":\"system\",\"content\":"); json::format_string(body, req.system_prompt[..]); body.push('}');
+        mcnt += 1;
+    }
+    if mcnt > 0 { body.push(','); }
+    body.append("{\"role\":\"user\",\"content\":"); json::format_string(body, req.user_prompt[..]); body.append("}]");
+    if req.tool_name.len > 0 {
+        body.append(",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":");
+        json::format_string(body, req.tool_name[..]);
+        body.append(",\"description\":"); json::format_string(body, req.tool_desc[..]);
+        body.append(",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}]");
+    }
+    body.push('}');
+
+    var extra: u8[>..] = [];
+    if api_key.len > 0 { format(extra, "Authorization: Bearer ", api_key, "\r\n"); }
+    var rh: u8[>..] = []; var rb: u8[>..] = [];
+    let st = kboot_http::client_request(host, port, "POST", path, "application/json", extra[..], body[..], timeout_ms, rh, rb);
+    resp.status = st;
+    if st < 200 || st >= 300 || rb.len == 0 { return false; }
+
+    var r = json::reader(rb[..]);
+    var sbuf: u8[>..] = [];
+    json::each_member(r) { k =>
+        if k == "usage" {
+            json::each_member(r) { uk =>
+                if uk == "prompt_tokens" { resp.prompt_tokens = json::read_int(r); }
+                else if uk == "completion_tokens" { resp.completion_tokens = json::read_int(r); }
+                else if uk == "total_tokens" { resp.total_tokens = json::read_int(r); }
+                else { json::skip(r); }
+            }
+        } else if k == "choices" {
+            var first_choice = true;
+            json::each_element(r) {
+                if first_choice {
+                    first_choice = false;
+                    json::each_member(r) { ck =>
+                        if ck == "message" {
+                            json::each_member(r) { mk =>
+                                if mk == "content" {
+                                    if json::peek(r) == '"' {
+                                        resp.content.clear();
+                                        resp.content.append(json::read_string(r, sbuf));
+                                    } else {
+                                        json::skip(r);
+                                    }
+                                } else if mk == "tool_calls" {
+                                    var first_tc = true;
+                                    json::each_element(r) {
+                                        if first_tc {
+                                            first_tc = false;
+                                            json::each_member(r) { tk =>
+                                                if tk == "function" {
+                                                    json::each_member(r) { fk =>
+                                                        if fk == "name" { resp.tool_call_name = kboot_ddd::clip(json::read_string(r, sbuf), 63); }
+                                                        else if fk == "arguments" {
+                                                            resp.tool_call_args.clear();
+                                                            resp.tool_call_args.append(json::read_string(r, sbuf));
+                                                        } else { json::skip(r); }
+                                                    }
+                                                } else { json::skip(r); }
+                                            }
+                                        } else { json::skip(r); }
+                                    }
+                                } else { json::skip(r); }
+                            }
+                        } else { json::skip(r); }
+                    }
+                } else { json::skip(r); }
+            }
+        } else {
+            json::skip(r);
+        }
+    }
+    if resp.total_tokens == 0 { resp.total_tokens = resp.prompt_tokens + resp.completion_tokens; }
+    return json::finish(r);
+}
+
+// Sliding-window overlapping RAG document chunker. Returns number of chunks pushed into `chunks_out`.
+fn rag_chunk_text(text: const u8[:], chunk_size: i64, overlap: i64, chunks_out: u8[..511][>..<]&) -> i64 {
+    chunks_out.clear();
+    if text.len == 0 || chunk_size <= 0 { return 0; }
+    let eff_sz = if chunk_size > 511 { 511 } else { chunk_size };
+    let eff_ov = if overlap < 0 { 0 } else if overlap >= eff_sz { eff_sz - 1 } else { overlap };
+    let step = eff_sz - eff_ov;
+    var pos: i64 = 0;
+    while pos < text.len {
+        let end = if pos + eff_sz > text.len { text.len } else { pos + eff_sz };
+        chunks_out.push(kboot_ddd::clip(text[pos..end], 511));
+        if end >= text.len { break; }
+        pos += step;
+    }
+    return chunks_out.len;
+}
+
+fn mesh_sqrt_f64(x: f64) -> f64 {
+    if x <= 0.0 { return 0.0; }
+    var g = if x >= 1.0 { x * 0.5 } else { 1.0 };
+    for _ in 24 { g = 0.5 * (g + x / g); }
+    return g;
+}
+
+// Cosine similarity between two equal-length dense embedding vectors (for in-memory RAG reranking).
+fn vec_cosine_similarity(a: const f64[:], b: const f64[:]) -> f64 {
+    if a.len == 0 || a.len != b.len { return 0.0; }
+    var dot: f64 = 0.0;
+    var na: f64 = 0.0;
+    var nb: f64 = 0.0;
+    for i in a.len {
+        dot += a[i] * b[i];
+        na += a[i] * a[i];
+        nb += b[i] * b[i];
+    }
+    let denom = mesh_sqrt_f64(na) * mesh_sqrt_f64(nb);
+    if denom <= 0.0 { return 0.0; }
+    return dot / denom;
+}

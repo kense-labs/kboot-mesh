@@ -290,5 +290,15 @@ fn main() {
     var jp: u8[>..] = [];
     assert(!kboot_mesh::jwks_remote_verify_es256(jrc, "a.b.c", 100, 1000, "iss", "aud", 0, jp));
 
+    // RAG sliding-window chunker + cosine similarity
+    var chunks: u8[..511][>..<] = [];
+    assert(kboot_mesh::rag_chunk_text("0123456789abcdef", 6, 2, chunks) == 4);
+    assert(chunks[0][..] == "012345" && chunks[1][..] == "456789" && chunks[3][..] == "cdef");
+    let va: f64[2] = [1.0, 0.0];
+    let vb: f64[2] = [0.0, 1.0];
+    let vc: f64[2] = [2.0, 0.0];
+    assert(kboot_mesh::vec_cosine_similarity(va[..], vc[..]) > 0.999);
+    assert(kboot_mesh::vec_cosine_similarity(va[..], vb[..]) < 0.001);
+
     print("kboot_mesh tests passed");
 }
