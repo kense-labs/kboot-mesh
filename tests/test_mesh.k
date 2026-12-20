@@ -232,5 +232,53 @@ fn main() {
     assert(fcb.call(1200) { kboot_ddd::ok_err() }.is_ok() && fcb.state == kboot_mesh::CB_CLOSED);
     let _ = fcb.record_failure(1300).record_success();
 
+    // Kense OS Stream Consumer Atomic Offset Ledger (MTR-02: idempotent dup, rollback, payload conflict halt)
+    assert(kboot_mesh::init_stream_offset_tables(db).is_ok());
+    var effect_count: i64 = 0;
+    let st1, se1 = kboot_mesh::stream_consume_atomic(db, "kmeter-g1", "khub.events", 0, 10, "ev_10", "{\"repo\":\"r1\"}") { txdb =>
+        let _ = txdb;
+        effect_count += 1;
+        kboot_ddd::ok_err()
+    };
+    assert(se1.is_ok() && st1 == kboot_mesh::STREAM_APPLIED && effect_count == 1);
+    // Exact redelivery -> STREAM_DUP_OK without running handler again
+    let st2, se2 = kboot_mesh::stream_consume_atomic(db, "kmeter-g1", "khub.events", 0, 10, "ev_10", "{\"repo\":\"r1\"}") { txdb =>
+        let _ = txdb;
+        effect_count += 1;
+        kboot_ddd::ok_err()
+    };
+    assert(se2.is_ok() && st2 == kboot_mesh::STREAM_DUP_OK && effect_count == 1);
+    // Handler error rolls back -> offset stays at 10, event not marked seen
+    let st_err, se_err = kboot_mesh::stream_consume_atomic(db, "kmeter-g1", "khub.events", 0, 11, "ev_11", "{\"repo\":\"r2\"}") { txdb =>
+        let _ = txdb;
+        kboot_ddd::err_infra("db_down", "simulated failure")
+    };
+    assert(se_err.is_err() && st_err == 0);
+    var coff: i64 = -1; var chalted = false;
+    assert(kboot_mesh::stream_committed_offset(db, "kmeter-g1", "khub.events", 0, coff, chalted));
+    assert(coff == 10 && !chalted);
+    // Same event_id with DIFFERENT payload -> STREAM_CONFLICT and group halted!
+    let st_c, se_c = kboot_mesh::stream_consume_atomic(db, "kmeter-g1", "khub.events", 0, 10, "ev_10", "{\"repo\":\"TAMPERED\"}") { txdb =>
+        let _ = txdb;
+        effect_count += 1;
+        kboot_ddd::ok_err()
+    };
+    assert(se_c.is_err() && st_c == kboot_mesh::STREAM_CONFLICT && effect_count == 1);
+    assert(kboot_mesh::stream_committed_offset(db, "kmeter-g1", "khub.events", 0, coff, chalted));
+    assert(coff == 10 && chalted);
+    // Subsequent fresh messages are rejected while halted!
+    let st_h, se_h = kboot_mesh::stream_consume_atomic(db, "kmeter-g1", "khub.events", 0, 11, "ev_11", "{\"repo\":\"r2\"}") { txdb =>
+        let _ = txdb;
+        effect_count += 1;
+        kboot_ddd::ok_err()
+    };
+    assert(se_h.is_err() && st_h == kboot_mesh::STREAM_HALTED && effect_count == 1);
+
+    // KFS artifact SHA-256 verification
+    var dig: u8[>..] = [];
+    kboot_auth::sha256_hex("artifact-bytes-v1", dig);
+    assert(kboot_mesh::artifact_verify_sha256("artifact-bytes-v1", dig[..]));
+    assert(!kboot_mesh::artifact_verify_sha256("artifact-bytes-v2", dig[..]));
+
     print("kboot_mesh tests passed");
 }

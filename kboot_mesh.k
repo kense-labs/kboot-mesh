@@ -812,3 +812,186 @@ fn mesh_relay_outbox_once(db: const kboot_orm::Db&, target_service: const u8[:],
     if kboot_ddd::is_err(ferr) { return -1, ferr; }
     return -1, kboot_ddd::err_infra("webhook_rejected", "downstream webhook returned non-2xx status");
 }
+
+// ---------------------------------------------------------------------------
+// Kense OS Stream Consumer Atomic Offset Ledger (KMQ -> KMeter / KRegistry)
+// Formally verified by specs/tla/StreamConsumerOffset.tla
+// ---------------------------------------------------------------------------
+
+const STREAM_APPLIED: i32 = 1;
+const STREAM_DUP_OK: i32 = 2;
+const STREAM_CONFLICT: i32 = -1;
+const STREAM_HALTED: i32 = -2;
+
+fn init_stream_offset_tables(db: const kboot_orm::Db&) -> kboot_ddd::DomainError {
+    return kboot_orm::db_exec(db, """
+        CREATE TABLE IF NOT EXISTS _kboot_stream_offsets (
+            consumer_group TEXT NOT NULL,
+            topic TEXT NOT NULL,
+            partition_id INTEGER NOT NULL,
+            committed_offset INTEGER NOT NULL DEFAULT -1,
+            halted INTEGER NOT NULL DEFAULT 0,
+            halt_reason TEXT NOT NULL DEFAULT '',
+            updated_at_ms INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (consumer_group, topic, partition_id)
+        );
+        CREATE TABLE IF NOT EXISTS _kboot_stream_seen (
+            consumer_group TEXT NOT NULL,
+            event_id TEXT NOT NULL,
+            payload_hash TEXT NOT NULL,
+            msg_offset INTEGER NOT NULL,
+            applied_at_ms INTEGER NOT NULL,
+            PRIMARY KEY (consumer_group, event_id)
+        );
+        """);
+}
+
+fn stream_committed_offset(db: const kboot_orm::Db&, consumer_group: const u8[:],
+                           topic: const u8[:], partition_id: i64,
+                           offset_out: i64&, halted_out: bool&) -> bool {
+    let sel, es = kboot_orm::db_prepare(db, """
+        SELECT committed_offset, halted FROM _kboot_stream_offsets
+        WHERE consumer_group = ? AND topic = ? AND partition_id = ? LIMIT 1
+        """);
+    if kboot_ddd::is_err(es) { return false; }
+    defer kboot_orm::sqlite_finalize(sel);
+    let _ = kboot_orm::sqlite_bind_text(sel, 1, consumer_group);
+    let _ = kboot_orm::sqlite_bind_text(sel, 2, topic);
+    let _ = kboot_orm::sqlite_bind_int(sel, 3, partition_id);
+    if kboot_orm::sqlite_step(sel) != kboot_orm::SQLITE_ROW {
+        offset_out = -1;
+        halted_out = false;
+        return false;
+    }
+    offset_out = kboot_orm::sqlite_col_int(sel, 0);
+    halted_out = kboot_orm::sqlite_col_int(sel, 1) != 0;
+    return true;
+}
+
+// Atomically process a stream message and commit its offset in a single DB transaction.
+// - Duplicate (consumer_group, event_id) with identical SHA-256 payload -> STREAM_DUP_OK (no double effect)
+// - Same event_id with mismatched payload -> persists halted=1 and returns STREAM_CONFLICT (MTR-02)
+// - Handler error -> rolls back everything; neither seen record nor offset advances.
+fn stream_consume_atomic<Handler>(db: const kboot_orm::Db&, consumer_group: const u8[:],
+                                  topic: const u8[:], partition_id: i64, msg_offset: i64,
+                                  event_id: const u8[:], payload_json: const u8[:]) -> i32, kboot_ddd::DomainError {
+    if consumer_group.len == 0 || topic.len == 0 || event_id.len == 0 || msg_offset < 0 {
+        return 0, kboot_ddd::err_validation("stream_msg", "consumer_group, topic, event_id, and non-negative offset required");
+    }
+    var phash: u8[>..] = [];
+    kboot_auth::sha256_hex(payload_json, phash);
+
+    let eb = kboot_orm::db_begin(db);
+    if kboot_ddd::is_err(eb) { return 0, eb; }
+
+    // 1. Check whether consumer group is halted
+    var cur_off: i64 = -1;
+    var is_halted = false;
+    let _ = stream_committed_offset(db, consumer_group, topic, partition_id, cur_off, is_halted);
+    if is_halted {
+        let _ = kboot_orm::db_rollback(db);
+        return STREAM_HALTED, kboot_ddd::err_concurrency("consumer group is halted due to payload conflict");
+    }
+
+    // 2. Check idempotent seen table for duplicate / conflicting event_id
+    let ssel, ses = kboot_orm::db_prepare(db,
+        "SELECT payload_hash FROM _kboot_stream_seen WHERE consumer_group = ? AND event_id = ? LIMIT 1");
+    if kboot_ddd::is_err(ses) {
+        let _ = kboot_orm::db_rollback(db);
+        return 0, ses;
+    }
+    let _ = kboot_orm::sqlite_bind_text(ssel, 1, consumer_group);
+    let _ = kboot_orm::sqlite_bind_text(ssel, 2, event_id);
+    if kboot_orm::sqlite_step(ssel) == kboot_orm::SQLITE_ROW {
+        var existing_h: u8[>..] = [];
+        kboot_orm::stmt_text(ssel, 0, existing_h);
+        kboot_orm::sqlite_finalize(ssel);
+        if existing_h[..] == phash[..] {
+            let _ = kboot_orm::db_commit(db);
+            return STREAM_DUP_OK, kboot_ddd::ok_err();
+        }
+        // Conflict detected: halt consumer group and persist halt flag atomically without advancing offset!
+        let hup, heu = kboot_orm::db_prepare(db, """
+            INSERT INTO _kboot_stream_offsets (consumer_group, topic, partition_id, committed_offset, halted, halt_reason, updated_at_ms)
+            VALUES (?, ?, ?, ?, 1, 'payload_hash_conflict', ?)
+            ON CONFLICT(consumer_group, topic, partition_id) DO UPDATE SET halted = 1, halt_reason = 'payload_hash_conflict', updated_at_ms = excluded.updated_at_ms
+            """);
+        if !kboot_ddd::is_err(heu) {
+            let _ = kboot_orm::sqlite_bind_text(hup, 1, consumer_group);
+            let _ = kboot_orm::sqlite_bind_text(hup, 2, topic);
+            let _ = kboot_orm::sqlite_bind_int(hup, 3, partition_id);
+            let _ = kboot_orm::sqlite_bind_int(hup, 4, cur_off);
+            let _ = kboot_orm::sqlite_bind_int(hup, 5, kboot_ddd::now_ms());
+            let _ = kboot_orm::sqlite_step(hup);
+            kboot_orm::sqlite_finalize(hup);
+        }
+        let _ = kboot_orm::db_commit(db);
+        return STREAM_CONFLICT, kboot_ddd::err_concurrency("stream event_id payload conflict; consumer group halted");
+    }
+    kboot_orm::sqlite_finalize(ssel);
+
+    // 3. Execute business handler inside the SAME ACID transaction
+    let herr = Handler(db);
+    if kboot_ddd::is_err(herr) {
+        let _ = kboot_orm::db_rollback(db);
+        return 0, herr;
+    }
+
+    // 4. Record seen event and advance committed offset atomically
+    let now = kboot_ddd::now_ms();
+    let ins, ie = kboot_orm::db_prepare(db, """
+        INSERT INTO _kboot_stream_seen (consumer_group, event_id, payload_hash, msg_offset, applied_at_ms)
+        VALUES (?, ?, ?, ?, ?)
+        """);
+    if kboot_ddd::is_err(ie) {
+        let _ = kboot_orm::db_rollback(db);
+        return 0, ie;
+    }
+    let _ = kboot_orm::sqlite_bind_text(ins, 1, consumer_group);
+    let _ = kboot_orm::sqlite_bind_text(ins, 2, event_id);
+    let _ = kboot_orm::sqlite_bind_text(ins, 3, phash[..]);
+    let _ = kboot_orm::sqlite_bind_int(ins, 4, msg_offset);
+    let _ = kboot_orm::sqlite_bind_int(ins, 5, now);
+    let irc = kboot_orm::sqlite_step(ins);
+    kboot_orm::sqlite_finalize(ins);
+    if irc != kboot_orm::SQLITE_DONE {
+        let _ = kboot_orm::db_rollback(db);
+        return 0, kboot_ddd::err_infra("stream_seen_insert_failed", "failed recording seen stream event");
+    }
+
+    let next_off = if msg_offset > cur_off { msg_offset } else { cur_off };
+    let up, ue = kboot_orm::db_prepare(db, """
+        INSERT INTO _kboot_stream_offsets (consumer_group, topic, partition_id, committed_offset, halted, halt_reason, updated_at_ms)
+        VALUES (?, ?, ?, ?, 0, '', ?)
+        ON CONFLICT(consumer_group, topic, partition_id) DO UPDATE SET
+            committed_offset = CASE WHEN excluded.committed_offset > committed_offset THEN excluded.committed_offset ELSE committed_offset END,
+            updated_at_ms = excluded.updated_at_ms
+        """);
+    if kboot_ddd::is_err(ue) {
+        let _ = kboot_orm::db_rollback(db);
+        return 0, ue;
+    }
+    let _ = kboot_orm::sqlite_bind_text(up, 1, consumer_group);
+    let _ = kboot_orm::sqlite_bind_text(up, 2, topic);
+    let _ = kboot_orm::sqlite_bind_int(up, 3, partition_id);
+    let _ = kboot_orm::sqlite_bind_int(up, 4, next_off);
+    let _ = kboot_orm::sqlite_bind_int(up, 5, now);
+    let urc = kboot_orm::sqlite_step(up);
+    kboot_orm::sqlite_finalize(up);
+    if urc != kboot_orm::SQLITE_DONE {
+        let _ = kboot_orm::db_rollback(db);
+        return 0, kboot_ddd::err_infra("stream_offset_update_failed", "failed advancing stream offset");
+    }
+
+    let ec = kboot_orm::db_commit(db);
+    if kboot_ddd::is_err(ec) { return 0, ec; }
+    return STREAM_APPLIED, kboot_ddd::ok_err();
+}
+
+// KFS / S3 Artifact Integrity Digest Helper (M3 artifact publish & verify)
+fn artifact_verify_sha256(content: const u8[:], expected_hex: const u8[:]) -> bool {
+    if expected_hex.len != 64 { return false; }
+    var actual: u8[>..] = [];
+    kboot_auth::sha256_hex(content, actual);
+    return ct_eq(actual[..], expected_hex);
+}
