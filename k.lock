@@ -1,11 +1,11 @@
 KLOCK	1
 project	kboot_mesh	.	0.6.0	40375edd70a4f36a386386bcd63f5714e036f708d4e8d93a259f2dec90ef3008
-git	kboot_ddd	https://github.com/kense-labs/kboot-ddd	0.5.0	b1b50ef92a05d0c3702945b229e84e00229702ce	41ef912613abd9d3c892e352e48cf0e0fab65398c3fb1cdb5106e6e99270c72a	main
-git	kboot_config	https://github.com/kense-labs/kboot-config	0.5.0	a8db7ea0728dd053792e408b3f59c4c78b93aca7	ea67855a400a8b8bd2a81386e177073e144cbf9833be355a960062661a428c45	main
-git	kboot_auth	https://github.com/kense-labs/kboot-auth	0.5.0	11191c7d156b3b063a9b1dd0163608f69ef816eb	eb2e86e7a5c9fa8844dbd2f5b3599ab0edda363a6af8a7e44a742b71a361c908	main
-git	kboot_validation	https://github.com/kense-labs/kboot-validation	0.5.0	edd6181b19af2529d268aaef09f366808bd5ea40	8e7c39028277a3ad82b6014733e1477f8279e172d1f7a292c7f51b902487d61e	main
-git	kboot_http	https://github.com/kense-labs/kboot-http	0.5.0	0b0f07bb98b113ca0a919ec114e3732ef49f49df	f86ce5d6d6451dbabee372eabd837854b85e17dfea986d13a94c4ab43d7daf96	main
-git	kboot_orm	https://github.com/kense-labs/kboot-orm	0.5.0	8aaf916003a99559fe53a3f43a70bd861ed2fac0	10a8f6398f44e0415d8f11eca483900d502ba36f6a960fc4417130ab05de0c68	main
+git	kboot_ddd	https://github.com/kense-labs/kboot-ddd	0.5.0	91d4077cff5293b33bfd49caf80df3d801a1994b	ac1dfd6dc57a2ed4ce970876b0f5becc2a0ed5b3bbc62f3ea8e790e70ed83733	main
+git	kboot_config	https://github.com/kense-labs/kboot-config	0.5.0	30eda7fd1f0ed09db48cb666a0daba4f300ae91d	e9ae7c5463b8bd2a8d5c0220c315820c74307d9bf21fdf04873adee9f7cbc0ae	main
+git	kboot_auth	https://github.com/kense-labs/kboot-auth	0.5.0	4e85169b054a5013ce21e348bea95a96a884a1ab	1ab870eecc29c8ed3a0db4ffcb6ff511cbf2f06e9dd21b361cef0e20db112f42	main
+git	kboot_validation	https://github.com/kense-labs/kboot-validation	0.5.0	a6a42c893d3f9c7d524f9f8953b21c50573d2488	353f21b1899e5cbf98d6a48d6fad29ce5592bb2fceaa76641a9197abf21a5192	main
+git	kboot_http	https://github.com/kense-labs/kboot-http	0.5.0	11a5f03878739c68f72060a6cc54a2bf02bb4826	70632a085567607cba3cc39e234d3784232e007a69bd7de3a1e2d0619f0f6f85	main
+git	kboot_orm	https://github.com/kense-labs/kboot-orm	0.5.0	e1ad24743f6feb7eb09fdfd5a162610634c8d020	4796de04022388ed2e2ffd7a0e15b1ad17fbcbaf51c28ccc773fc4a412c10052	main
 edge	0	1	run	main
 edge	0	2	run	main
 edge	0	3	run	main
@@ -18,4 +18,4 @@ edge	5	1	run	main
 edge	5	2	run	main
 edge	5	4	run	main
 edge	6	1	run	main
-checksum	8b36a786e79c46d66af6181624b54142332463a82d211f6d03d47087f153fe32
+checksum	1ad29e6bd0910b25b727ba2c440022f8bdcceb671d256b5a29b6c7f500829744

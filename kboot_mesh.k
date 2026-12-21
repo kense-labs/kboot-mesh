@@ -245,7 +245,7 @@ fn mesh_cb_unlock() {
     ffi::atomic_store_i64(mesh_cb_lock_ptr(), 0);
 }
 
-fn cb_allow_token(cb: CircuitBreaker&, now_ms: i64, admitted_state_out: i32&, admitted_epoch_out: i64&) -> bool {
+checkfree fn cb_allow_token(cb: CircuitBreaker&, now_ms: i64, admitted_state_out: i32&, admitted_epoch_out: i64&) -> bool {
     mesh_cb_lock();
     if cb.state == CB_CLOSED {
         if cb.closed_epoch <= 0 { cb.closed_epoch = 1; }
@@ -287,7 +287,7 @@ fn cb_allow(cb: CircuitBreaker&, now_ms: i64) -> bool {
     return cb_allow_token(cb, now_ms, st, ep);
 }
 
-fn cb_record_success_impl(cb: CircuitBreaker&, fenced: bool, admitted_state: i32, admitted_epoch: i64) {
+checkfree fn cb_record_success_impl(cb: CircuitBreaker&, fenced: bool, admitted_state: i32, admitted_epoch: i64) {
     mesh_cb_lock();
     if cb.state == CB_CLOSED {
         if cb.closed_epoch <= 0 { cb.closed_epoch = 1; }
@@ -333,7 +333,7 @@ fn cb_record_success(cb: CircuitBreaker&) {
     cb_record_success_impl(cb, false, 0, 0);
 }
 
-fn cb_record_failure_impl(cb: CircuitBreaker&, now_ms: i64, fenced: bool, admitted_state: i32, admitted_epoch: i64) {
+checkfree fn cb_record_failure_impl(cb: CircuitBreaker&, now_ms: i64, fenced: bool, admitted_state: i32, admitted_epoch: i64) {
     mesh_cb_lock();
     let fail_thr = if cb.failure_threshold > 0 { cb.failure_threshold } else { 1 };
     let rst_ms = if cb.reset_timeout_ms >= 0 { cb.reset_timeout_ms } else { 0 };
