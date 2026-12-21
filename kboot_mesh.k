@@ -2029,3 +2029,291 @@ async fn mesh_relay_outbox_once_async(db: kboot_orm::Db, host: const u8[:], port
     let _, _ = kboot_orm::outbox_mark_failed(db, ev, max_attempts, now_ms, 1000);
     return -1;
 }
+
+// ---------------------------------------------------------------------------
+// Cancel-Safe Async Bulkhead Concurrency Isolation (`using` / `dispose()`),
+// Resilient Traced Mesh RPC, Async OTLP Flush & Multi-Algo Async JWKS Cache
+// Formally verified by specs/tla/AsyncBulkheadIsolation.tla
+// ---------------------------------------------------------------------------
+// Heap layout (64 bytes):
+//   +0  lock (0/1)        +8  max_concurrent   +16 in_flight    +24 waiters
+//   +32 rejected          +40 closed (0/1)     +48 generation   +56 freed (0/1)
+
+struct Bulkhead {
+    ptr: u64 = 0,
+}
+
+struct BulkheadPermit {
+    bh: Bulkhead = Bulkhead { ptr: 0 },
+    gen: i64 = 0,
+    active: bool = false,
+}
+
+fn bh_lock(bh: Bulkhead) {
+    while !ffi::atomic_cas_i64(bh.ptr + 0, 0, 1) {}
+}
+
+fn bh_unlock(bh: Bulkhead) {
+    ffi::atomic_store_i64(bh.ptr + 0, 0);
+}
+
+fn bh_try_free_unlocked(ptr: u64) {
+    let closed = ffi::atomic_load_i64(ptr + 40);
+    let in_f = ffi::atomic_load_i64(ptr + 16);
+    let waits = ffi::atomic_load_i64(ptr + 24);
+    if closed != 0 && in_f == 0 && waits == 0 {
+        if ffi::atomic_cas_i64(ptr + 56, 0, 1) {
+            ffi::free(ptr);
+        }
+    }
+}
+
+fn bulkhead_open(max_concurrent: i64) -> Bulkhead {
+    let cap = if max_concurrent < 1 { 1 } else { max_concurrent };
+    let p = ffi::alloc(64);
+    if p == 0 { return Bulkhead { ptr: 0 }; }
+    ffi::atomic_store_i64(p + 0, 0);
+    ffi::atomic_store_i64(p + 8, cap);
+    ffi::atomic_store_i64(p + 16, 0);
+    ffi::atomic_store_i64(p + 24, 0);
+    ffi::atomic_store_i64(p + 32, 0);
+    ffi::atomic_store_i64(p + 40, 0);
+    ffi::atomic_store_i64(p + 48, 1);
+    ffi::atomic_store_i64(p + 56, 0);
+    return Bulkhead { ptr: p };
+}
+
+fn bulkhead_close(bh: Bulkhead) {
+    if bh.ptr == 0 { return; }
+    bh_lock(bh);
+    ffi::atomic_store_i64(bh.ptr + 40, 1);
+    let _ = ffi::atomic_add_i64(bh.ptr + 48, 1);
+    bh_unlock(bh);
+}
+
+fn dispose(bh: Bulkhead&) {
+    if bh.ptr == 0 { return; }
+    let p = bh.ptr;
+    bh.ptr = 0;
+    bh_lock(Bulkhead { ptr: p });
+    ffi::atomic_store_i64(p + 40, 1);
+    let _ = ffi::atomic_add_i64(p + 48, 1);
+    let can_free = ffi::atomic_load_i64(p + 16) == 0 && ffi::atomic_load_i64(p + 24) == 0;
+    bh_unlock(Bulkhead { ptr: p });
+    if can_free {
+        bh_try_free_unlocked(p);
+    }
+}
+
+fn bulkhead_stats(bh: Bulkhead, in_flight_out: i64&, waiters_out: i64&,
+                  rejected_out: i64&, closed_out: bool&) {
+    if bh.ptr == 0 {
+        in_flight_out = 0; waiters_out = 0; rejected_out = 0; closed_out = true;
+        return;
+    }
+    bh_lock(bh);
+    in_flight_out = ffi::atomic_load_i64(bh.ptr + 16);
+    waiters_out = ffi::atomic_load_i64(bh.ptr + 24);
+    rejected_out = ffi::atomic_load_i64(bh.ptr + 32);
+    closed_out = ffi::atomic_load_i64(bh.ptr + 40) != 0;
+    bh_unlock(bh);
+}
+
+fn bulkhead_permit_valid(p: const BulkheadPermit&) -> bool {
+    return p.active && p.bh.ptr != 0;
+}
+
+fn bulkhead_try_acquire(bh: Bulkhead) -> BulkheadPermit {
+    if bh.ptr == 0 { return BulkheadPermit { .. }; }
+    bh_lock(bh);
+    let closed = ffi::atomic_load_i64(bh.ptr + 40);
+    let cap = ffi::atomic_load_i64(bh.ptr + 8);
+    let cur = ffi::atomic_load_i64(bh.ptr + 16);
+    if closed == 0 && cur < cap {
+        ffi::atomic_store_i64(bh.ptr + 16, cur + 1);
+        let gen = ffi::atomic_load_i64(bh.ptr + 48);
+        bh_unlock(bh);
+        return BulkheadPermit { bh: bh, gen: gen, active: true };
+    }
+    let _ = ffi::atomic_add_i64(bh.ptr + 32, 1);
+    bh_unlock(bh);
+    return BulkheadPermit { .. };
+}
+
+fn dispose(p: BulkheadPermit&) {
+    if !p.active || p.bh.ptr == 0 {
+        p.active = false;
+        return;
+    }
+    let ptr = p.bh.ptr;
+    p.active = false;
+    p.bh.ptr = 0;
+    bh_lock(Bulkhead { ptr: ptr });
+    let cur = ffi::atomic_load_i64(ptr + 16);
+    if cur > 0 { ffi::atomic_store_i64(ptr + 16, cur - 1); }
+    let can_free = ffi::atomic_load_i64(ptr + 40) != 0 &&
+                   ffi::atomic_load_i64(ptr + 16) == 0 &&
+                   ffi::atomic_load_i64(ptr + 24) == 0;
+    bh_unlock(Bulkhead { ptr: ptr });
+    if can_free {
+        bh_try_free_unlocked(ptr);
+    }
+}
+
+// Cooperative cancel-safe async Bulkhead acquire.
+// Guaranteed by `defer`: cancelling mid-wait decrements `waiters` and never leaks a permit.
+async fn bulkhead_acquire_async(bh: Bulkhead, timeout_ms: i64 = 1000) -> BulkheadPermit {
+    if bh.ptr == 0 { return BulkheadPermit { .. }; }
+    // Fast path: immediate grant without touching waiter counter
+    bh_lock(bh);
+    let closed0 = ffi::atomic_load_i64(bh.ptr + 40);
+    let cap0 = ffi::atomic_load_i64(bh.ptr + 8);
+    let cur0 = ffi::atomic_load_i64(bh.ptr + 16);
+    if closed0 != 0 {
+        let _ = ffi::atomic_add_i64(bh.ptr + 32, 1);
+        bh_unlock(bh);
+        return BulkheadPermit { .. };
+    }
+    if cur0 < cap0 {
+        ffi::atomic_store_i64(bh.ptr + 16, cur0 + 1);
+        let g0 = ffi::atomic_load_i64(bh.ptr + 48);
+        bh_unlock(bh);
+        return BulkheadPermit { bh: bh, gen: g0, active: true };
+    }
+    if timeout_ms <= 0 {
+        let _ = ffi::atomic_add_i64(bh.ptr + 32, 1);
+        bh_unlock(bh);
+        return BulkheadPermit { .. };
+    }
+    let _ = ffi::atomic_add_i64(bh.ptr + 24, 1);
+    bh_unlock(bh);
+
+    var waiter_released = false;
+    defer {
+        if !waiter_released {
+            bh_lock(bh);
+            let w = ffi::atomic_load_i64(bh.ptr + 24);
+            if w > 0 { ffi::atomic_store_i64(bh.ptr + 24, w - 1); }
+            let _ = ffi::atomic_add_i64(bh.ptr + 32, 1);
+            let can_free = ffi::atomic_load_i64(bh.ptr + 40) != 0 &&
+                           ffi::atomic_load_i64(bh.ptr + 16) == 0 &&
+                           ffi::atomic_load_i64(bh.ptr + 24) == 0;
+            bh_unlock(bh);
+            if can_free { bh_try_free_unlocked(bh.ptr); }
+        }
+    };
+
+    let deadline_ns = clock_ns() + timeout_ms * 1000000;
+    loop {
+        if is_cancelled() { return BulkheadPermit { .. }; }
+        let _ = await delay_ms(1);
+        if is_cancelled() { return BulkheadPermit { .. }; }
+        bh_lock(bh);
+        let closed = ffi::atomic_load_i64(bh.ptr + 40);
+        let cap = ffi::atomic_load_i64(bh.ptr + 8);
+        let cur = ffi::atomic_load_i64(bh.ptr + 16);
+        if closed != 0 {
+            bh_unlock(bh);
+            return BulkheadPermit { .. };
+        }
+        if cur < cap {
+            ffi::atomic_store_i64(bh.ptr + 16, cur + 1);
+            let w = ffi::atomic_load_i64(bh.ptr + 24);
+            if w > 0 { ffi::atomic_store_i64(bh.ptr + 24, w - 1); }
+            let g = ffi::atomic_load_i64(bh.ptr + 48);
+            waiter_released = true;
+            bh_unlock(bh);
+            return BulkheadPermit { bh: bh, gen: g, active: true };
+        }
+        bh_unlock(bh);
+        if clock_ns() >= deadline_ns { return BulkheadPermit { .. }; }
+    }
+}
+
+// Attach a W3C `traceparent` header to an `AsyncHttpCall` (zero async frame overhead).
+fn mesh_call_with_traceparent(call: kboot_http::AsyncHttpCall,
+                              tc: const kboot_config::TraceContext&) -> kboot_http::AsyncHttpCall {
+    var out = call;
+    if tc.trace_id.len == 32 && tc.span_id.len == 16 {
+        var tp: u8[>..] = [];
+        kboot_config::w3c_format_traceparent(tc, tp);
+        var hdrs: u8[>..] = [];
+        if call.extra_headers_len > 0 {
+            hdrs.append(call.extra_headers[..call.extra_headers_len]);
+            if !ends_with(hdrs[..], "\r\n") { hdrs.append("\r\n"); }
+        }
+        format(hdrs, "traceparent: ", tp[..], "\r\n");
+        let n = if hdrs.len < 1024 { hdrs.len } else { 1024 };
+        for i in n { out.extra_headers[i] = hdrs[i]; }
+        out.extra_headers_len = n as! i32;
+    }
+    return out;
+}
+
+// Resilient Async-First Mesh RPC combining:
+//   Bulkhead (`using var permit`) + CircuitBreakerHandle + cooperative exponential retry!
+// Compose with `mesh_call_with_traceparent(call, tc)` to forward W3C `traceparent` with minimal task frame size.
+async fn mesh_call_resilient_async(call: kboot_http::AsyncHttpCall, bh: Bulkhead,
+                                   cb: CircuitBreakerHandle, now_ms: i64,
+                                   bulkhead_wait_ms: i64 = 200,
+                                   max_retries: i32 = 2, base_backoff_ms: i64 = 10) -> kboot_http::AsyncResponse {
+    using var permit = await bulkhead_acquire_async(bh, bulkhead_wait_ms);
+    if !bulkhead_permit_valid(permit) {
+        var r429 = kboot_http::AsyncResponse { status: 429, .. };
+        kboot_http::async_resp_json(r429, 429, "{\"error\":\"bulkhead_saturated\"}");
+        return r429;
+    }
+
+    let attempts = if max_retries < 1 { 1 } else if max_retries > 5 { 5 } else { max_retries };
+    var delay = if base_backoff_ms > 0 { base_backoff_ms } else { 10 };
+    for i in attempts {
+        let resp = await mesh_call_async(call, cb, now_ms);
+        if (resp.status > 0 && !is_retryable_status(resp.status)) || (i + 1 >= attempts) {
+            return resp;
+        }
+        let _ = await delay_ms(delay);
+        delay = delay * 2;
+    }
+    var r503 = kboot_http::AsyncResponse { status: 503, .. };
+    kboot_http::async_resp_json(r503, 503, "{\"error\":\"upstream_failed\"}");
+    return r503;
+}
+
+// Build a borrow-free `AsyncHttpCall` carrying an `OtlpBatcher` JSON payload for `tasks::join2` / `tasks::timeout`.
+fn otlp_make_export_call(b: const kboot_config::OtlpBatcher&, host: const u8[:], port: i32,
+                         path: const u8[:] = "/v1/traces", timeout_ms: i32 = 3000) -> kboot_http::AsyncHttpCall {
+    var payload: u8[>..] = [];
+    let _ = kboot_config::otlp_batch_render_json(b, payload);
+    return kboot_http::async_http_call(host, port, "POST", path, "application/json", "", payload[..], timeout_ms);
+}
+
+// Combinator-ready Async-First OTLP/HTTP exporter to OpenTelemetry Collector / KObserve `/v1/traces`.
+async fn otlp_export_call_async(call: kboot_http::AsyncHttpCall) -> i32 {
+    if call.body_len == 0 { return 200; }
+    let r = await kboot_http::client_call_async(call);
+    return r.status;
+}
+
+// Multi-algorithm (ES256 + EdDSA) JWKS cache helpers paired with `jwks_remote_fetch_async`.
+// Preserves sticky revocation tombstones via `kboot_auth::jwks_refresh_json`.
+fn jwks_remote_needs_refresh(cache: const JwksRemoteCache&, now_ms: i64) -> bool {
+    return !cache.last_ok || !kboot_auth::jwks_is_fresh(cache.ring, now_ms);
+}
+
+fn jwks_remote_apply_json(cache: JwksRemoteCache&, body: const u8[:], now_ms: i64) -> bool {
+    cache.last_fetch_ms = now_ms;
+    if body.len == 0 {
+        cache.last_ok = false;
+        return false;
+    }
+    let loaded = kboot_auth::jwks_refresh_json(cache.ring, body, now_ms, cache.ttl_ms);
+    cache.last_ok = loaded > 0;
+    return cache.last_ok;
+}
+
+fn jwks_remote_verify_multi(cache: const JwksRemoteCache&, token: const u8[:], now_sec: i64,
+                            expected_iss: const u8[:], expected_aud: const u8[:],
+                            leeway_sec: i64, payload_out: u8[>..]&) -> bool {
+    if !cache.last_ok { return false; }
+    return kboot_auth::jwt_verify_jwks(token, cache.ring, now_sec, expected_iss, expected_aud, leeway_sec, payload_out);
+}

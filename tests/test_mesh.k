@@ -1,12 +1,164 @@
 import std;
 import net;
+import tasks;
 import kboot_ddd;
+import kboot_config;
+import kboot_auth;
 import kboot_http;
 import kboot_orm;
 import kboot_mesh from "..";
 
 struct PingReq { msg: u8[..63] = "" }
 struct PingResp { reply: u8[..63] = "", trace: u8[..63] = "" }
+
+async fn bh_waiter_task(bh: kboot_mesh::Bulkhead, wait_ms: i64) -> bool {
+    using var p = await kboot_mesh::bulkhead_acquire_async(bh, wait_ms);
+    return kboot_mesh::bulkhead_permit_valid(p);
+}
+
+async fn mock_retry_trace_server(lfd: i64) -> bool {
+    var saw_tp = false;
+    for attempt in 2 {
+        let pfd = await net::accept_async(lfd, 3000);
+        if pfd <= 0 { return false; }
+        using var peer = kboot_http::tcp_socket_wrap(pfd);
+        using var req = kboot_http::Request { .. };
+        if (await kboot_http::read_request_async(peer.fd, 3000, req)) != 1 { return false; }
+        if req.traceparent_len > 0 && starts_with(req.traceparent[..req.traceparent_len], "00-4bf92f3577b34da6a3ce929d0e0e4736-") {
+            saw_tp = true;
+        }
+        using var resp = kboot_http::Response { .. };
+        if attempt == 0 {
+            let _ = resp.json(503, "{\"error\":\"retry_me\"}");
+        } else {
+            let _ = resp.json(200, "{\"ok\":true}");
+        }
+        if !(await kboot_http::write_response_async(peer.fd, resp, 3000)) { return false; }
+    }
+    return saw_tp;
+}
+
+async fn mock_otlp_collector(lfd: i64) -> bool {
+    let pfd = await net::accept_async(lfd, 3000);
+    if pfd <= 0 { return false; }
+    using var peer = kboot_http::tcp_socket_wrap(pfd);
+    using var req = kboot_http::Request { .. };
+    if (await kboot_http::read_request_async(peer.fd, 3000, req)) != 1 { return false; }
+    let ok = req.path[..req.path_len] == "/v1/traces" &&
+             find(req.body[..req.body_len], "\"resourceSpans\"") >= 0 &&
+             find(req.body[..req.body_len], "\"POST /v1/pay\"") >= 0;
+    using var resp = kboot_http::Response { .. };
+    let _ = resp.json(if ok { 200 } else { 400 }, "{}");
+    return (await kboot_http::write_response_async(peer.fd, resp, 3000)) && ok;
+}
+
+async fn mock_jwks_server(lfd: i64, jwks_body: u8[..511]) -> bool {
+    let pfd = await net::accept_async(lfd, 3000);
+    if pfd <= 0 { return false; }
+    using var peer = kboot_http::tcp_socket_wrap(pfd);
+    using var req = kboot_http::Request { .. };
+    if (await kboot_http::read_request_async(peer.fd, 3000, req)) != 1 { return false; }
+    using var resp = kboot_http::Response { .. };
+    let _ = resp.json(200, jwks_body[..]);
+    return await kboot_http::write_response_async(peer.fd, resp, 3000);
+}
+
+async fn run_async_mesh_resilience_tests() -> bool {
+    // A. Bulkhead concurrency cap, saturation, deterministic `using` release, and mid-wait cancel safety
+    {
+        using var bh = kboot_mesh::bulkhead_open(2);
+        var in_f: i64 = 0; var waits: i64 = 0; var rej: i64 = 0; var cl = false;
+        {
+            using var p1 = kboot_mesh::bulkhead_try_acquire(bh);
+            using var p2 = kboot_mesh::bulkhead_try_acquire(bh);
+            assert(kboot_mesh::bulkhead_permit_valid(p1) && kboot_mesh::bulkhead_permit_valid(p2));
+            let p3 = kboot_mesh::bulkhead_try_acquire(bh);
+            assert(!kboot_mesh::bulkhead_permit_valid(p3));
+            // Cancel a parked waiter mid-await via `tasks::timeout` -> waiter counter MUST return to 0!
+            let got, fin = await tasks::timeout(bh_waiter_task(bh, 5000), 25);
+            assert(!fin && !got);
+            kboot_mesh::bulkhead_stats(bh, in_f, waits, rej, cl);
+            assert(in_f == 2 && waits == 0 && rej >= 2 && !cl);
+        }
+        kboot_mesh::bulkhead_stats(bh, in_f, waits, rej, cl);
+        assert(in_f == 0 && waits == 0 && !cl);
+    }
+
+    // B. Resilient traced async RPC: Bulkhead + W3C traceparent injection + CircuitBreaker + 503->200 retry
+    {
+        let lfd = net::listen_tcp("127.0.0.1", 0);
+        assert(lfd > 0);
+        using var l = kboot_http::tcp_socket_wrap(lfd);
+        let port = net::local_port(l.fd);
+        using var bh = kboot_mesh::bulkhead_open(4);
+        using var cb = kboot_mesh::cb_handle_new(5, 1000, 1);
+        var tc = kboot_config::TraceContext { .. };
+        assert(kboot_config::w3c_parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", tc));
+        let call = kboot_mesh::mesh_call_with_traceparent(
+            kboot_http::async_http_call("127.0.0.1", port, "GET", "/v1/pay", "", "", "", 3000), tc);
+        let srv_ok, r = await tasks::join2(
+            mock_retry_trace_server(l.fd),
+            kboot_mesh::mesh_call_resilient_async(call, bh, cb, 1000, 200, 2, 5)
+        );
+        assert(srv_ok && r.status == 200 && find(r.body[..r.body_len], "\"ok\":true") >= 0);
+        var in_f: i64 = 0; var waits: i64 = 0; var rej: i64 = 0; var cl = false;
+        kboot_mesh::bulkhead_stats(bh, in_f, waits, rej, cl);
+        assert(in_f == 0 && waits == 0);
+    }
+
+    // C. Async OTLP/HTTP batch flush against live in-process OTLP collector
+    {
+        let lfd = net::listen_tcp("127.0.0.1", 0);
+        assert(lfd > 0);
+        using var l = kboot_http::tcp_socket_wrap(lfd);
+        let port = net::local_port(l.fd);
+        var tc = kboot_config::w3c_new_root_context(true);
+        var batch = kboot_config::OtlpBatcher { service: "pay-svc", max_batch: 16, .. };
+        {
+            using var sp = kboot_config::span_start("pay-svc", "POST /v1/pay", tc, "tenant", "orgA");
+            assert(kboot_config::span_finish_into(sp, batch));
+        }
+        assert(batch.spans.len == 1);
+        let otlp_call = kboot_mesh::otlp_make_export_call(batch, "127.0.0.1", port, "/v1/traces", 3000);
+        let col_ok, st = await tasks::join2(
+            mock_otlp_collector(l.fd),
+            kboot_mesh::otlp_export_call_async(otlp_call)
+        );
+        if st >= 200 && st < 300 { kboot_config::otlp_batch_clear(batch); }
+        assert(col_ok && st == 200 && batch.spans.len == 0);
+    }
+
+    // D. Async multi-algorithm (EdDSA) remote JWKS fetch & verification
+    {
+        var seed: u8[32] = [0; 32];
+        var pub_k: u8[32] = [0; 32];
+        assert(kboot_auth::ed25519_keygen(seed[..], pub_k[..]));
+        var srv_ring = kboot_auth::JwksKeyRing { .. };
+        assert(kboot_auth::jwks_add_ed25519(srv_ring, "ed-2026", pub_k[..]));
+        var jwks_json: u8[>..] = [];
+        kboot_auth::jwks_export_json(srv_ring, jwks_json);
+        var tok: u8[>..] = [];
+        assert(kboot_auth::jwt_sign_eddsa("ed-2026", "{\"sub\":\"u9\",\"iss\":\"kauth\",\"aud\":\"api\",\"exp\":5000}", seed[..], tok));
+
+        let lfd = net::listen_tcp("127.0.0.1", 0);
+        assert(lfd > 0);
+        using var l = kboot_http::tcp_socket_wrap(lfd);
+        let port = net::local_port(l.fd);
+        var cache = kboot_mesh::JwksRemoteCache { port: port, ttl_ms: 60000, .. };
+        assert(kboot_mesh::jwks_remote_needs_refresh(cache, 1000000));
+        let jwks_call = kboot_http::async_http_call("127.0.0.1", port, "GET", "/.well-known/jwks.json", "", "", "", 3000);
+        let j_ok, jresp = await tasks::join2(
+            mock_jwks_server(l.fd, kboot_ddd::clip(jwks_json[..], 511)),
+            kboot_http::client_call_async(jwks_call)
+        );
+        assert(j_ok && jresp.status == 200 && kboot_mesh::jwks_remote_apply_json(cache, jresp.body[..jresp.body_len], 1000000));
+        assert(!kboot_mesh::jwks_remote_needs_refresh(cache, 1000000));
+        var claims_out: u8[>..] = [];
+        assert(kboot_mesh::jwks_remote_verify_multi(cache, tok[..], 1000, "kauth", "api", 0, claims_out));
+        assert(find(claims_out[..], "\"sub\":\"u9\"") >= 0);
+    }
+    return true;
+}
 
 fn main() {
     var db, eopen = kboot_orm::db_open_sqlite(":memory:");
@@ -299,6 +451,8 @@ fn main() {
     let vc: f64[2] = [2.0, 0.0];
     assert(kboot_mesh::vec_cosine_similarity(va[..], vc[..]) > 0.999);
     assert(kboot_mesh::vec_cosine_similarity(va[..], vb[..]) < 0.001);
+
+    assert(run_async_mesh_resilience_tests().join());
 
     print("kboot_mesh tests passed");
 }
