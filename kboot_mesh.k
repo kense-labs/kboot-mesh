@@ -25,7 +25,8 @@ import kboot_orm;
 // ---------------------------------------------------------------------------
 
 decorator Service(name: const u8[:], version: const u8[:]) on struct;
-decorator RpcEndpoint(service: const u8[:], method: const u8[:], path: const u8[:]) on fn;
+decorator RpcEndpoint(service: const u8[:], method: const u8[:], path: const u8[:]) on async fn;
+decorator RpcEndpointSync(service: const u8[:], method: const u8[:], path: const u8[:]) on fn;
 
 // ---------------------------------------------------------------------------
 // Mesh Persistence Tables (Service Registry, Idempotency Keys & Consumer Inbox)

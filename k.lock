@@ -1,11 +1,11 @@
 KLOCK	1
 project	kboot_mesh	.	0.6.0	40375edd70a4f36a386386bcd63f5714e036f708d4e8d93a259f2dec90ef3008
 git	kboot_ddd	https://github.com/kense-labs/kboot-ddd	0.5.0	b1b50ef92a05d0c3702945b229e84e00229702ce	41ef912613abd9d3c892e352e48cf0e0fab65398c3fb1cdb5106e6e99270c72a	main
-git	kboot_config	https://github.com/kense-labs/kboot-config	0.5.0	f5ab0a59baf3d2b2846c0ca32fae45ec104278c2	97005079d9d46532d31208ec2d4a6b9964776a759745ea2e9733ec16b6d0be83	main
+git	kboot_config	https://github.com/kense-labs/kboot-config	0.5.0	a8db7ea0728dd053792e408b3f59c4c78b93aca7	ea67855a400a8b8bd2a81386e177073e144cbf9833be355a960062661a428c45	main
 git	kboot_auth	https://github.com/kense-labs/kboot-auth	0.5.0	11191c7d156b3b063a9b1dd0163608f69ef816eb	eb2e86e7a5c9fa8844dbd2f5b3599ab0edda363a6af8a7e44a742b71a361c908	main
-git	kboot_validation	https://github.com/kense-labs/kboot-validation	0.5.0	4c4a7ae403afe0f5b1d9224e61b7be1416b31718	8e7c39028277a3ad82b6014733e1477f8279e172d1f7a292c7f51b902487d61e	main
-git	kboot_http	https://github.com/kense-labs/kboot-http	0.5.0	b18bfb7c92bbe545d861d6749ed2c685851a320b	60aa540dc3aa4d7710532f82ac0207a9a415251119ba04f02ad0aa484c8fb093	main
-git	kboot_orm	https://github.com/kense-labs/kboot-orm	0.5.0	38c6f892a331b95fb054210ca9820974edec7ea1	10a8f6398f44e0415d8f11eca483900d502ba36f6a960fc4417130ab05de0c68	main
+git	kboot_validation	https://github.com/kense-labs/kboot-validation	0.5.0	edd6181b19af2529d268aaef09f366808bd5ea40	8e7c39028277a3ad82b6014733e1477f8279e172d1f7a292c7f51b902487d61e	main
+git	kboot_http	https://github.com/kense-labs/kboot-http	0.5.0	0b0f07bb98b113ca0a919ec114e3732ef49f49df	f86ce5d6d6451dbabee372eabd837854b85e17dfea986d13a94c4ab43d7daf96	main
+git	kboot_orm	https://github.com/kense-labs/kboot-orm	0.5.0	8aaf916003a99559fe53a3f43a70bd861ed2fac0	10a8f6398f44e0415d8f11eca483900d502ba36f6a960fc4417130ab05de0c68	main
 edge	0	1	run	main
 edge	0	2	run	main
 edge	0	3	run	main
@@ -18,4 +18,4 @@ edge	5	1	run	main
 edge	5	2	run	main
 edge	5	4	run	main
 edge	6	1	run	main
-checksum	5c5074334ae6c63a2b68e9901e095bbe1253187ddd3f64a168fc5349c18842c0
+checksum	8b36a786e79c46d66af6181624b54142332463a82d211f6d03d47087f153fe32
