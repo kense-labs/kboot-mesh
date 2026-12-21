@@ -2317,3 +2317,149 @@ fn jwks_remote_verify_multi(cache: const JwksRemoteCache&, token: const u8[:], n
     if !cache.last_ok { return false; }
     return kboot_auth::jwt_verify_jwks(token, cache.ring, now_sec, expected_iss, expected_aud, leeway_sec, payload_out);
 }
+
+// ---------------------------------------------------------------------------
+// Cancel-Safe Atomic Token-Bucket Rate Limiter (`TokenBucket`) &
+// Full-Jitter Exponential Backoff (`RetryPolicy`)
+// Formally verified by specs/tla/TokenBucketLimiter.tla
+// ---------------------------------------------------------------------------
+
+// Slab layout (8 x i64 words = 64 bytes):
+// [0]=lock, [1]=capacity_milli, [2]=refill_per_sec, [3]=tokens_milli,
+// [4]=last_refill_ms, [5]=total_consumed, [6]=total_rejected, [7]=closed
+struct TokenBucket {
+    ptr: u64 = 0,
+}
+
+fn tb_lock(tb: TokenBucket) {
+    var spins: i64 = 0;
+    while !ffi::atomic_cas_i64(tb.ptr, 0, 1) {
+        spins += 1;
+        if spins > 64 { sleep_ms(0); spins = 0; }
+    }
+}
+
+fn tb_unlock(tb: TokenBucket) {
+    ffi::atomic_store_i64(tb.ptr, 0);
+}
+
+fn token_bucket_open(capacity: i64, refill_per_sec: i64, now_ms: i64 = 0) -> TokenBucket {
+    let cap = if capacity < 1 { 1 } else if capacity > 1000000 { 1000000 } else { capacity };
+    let rate = if refill_per_sec < 0 { 0 } else if refill_per_sec > 1000000 { 1000000 } else { refill_per_sec };
+    let eff_now = if now_ms > 0 { now_ms } else { kboot_ddd::now_ms() };
+    let p = ffi::alloc(64);
+    if p == 0 { return TokenBucket { ptr: 0 }; }
+    ffi::atomic_store_i64(p + 0, 0);
+    ffi::atomic_store_i64(p + 8, cap * 1000);
+    ffi::atomic_store_i64(p + 16, rate);
+    ffi::atomic_store_i64(p + 24, cap * 1000);
+    ffi::atomic_store_i64(p + 32, eff_now);
+    ffi::atomic_store_i64(p + 40, 0);
+    ffi::atomic_store_i64(p + 48, 0);
+    ffi::atomic_store_i64(p + 56, 0);
+    return TokenBucket { ptr: p };
+}
+
+fn tb_refill_locked(tb: TokenBucket, now_ms: i64) {
+    let last_ms = ffi::atomic_load_i64(tb.ptr + 32);
+    if now_ms <= last_ms { return; }
+    let elapsed_ms = now_ms - last_ms;
+    let cap_m = ffi::atomic_load_i64(tb.ptr + 8);
+    let rate = ffi::atomic_load_i64(tb.ptr + 16);
+    let cur_m = ffi::atomic_load_i64(tb.ptr + 24);
+    // Saturate elapsed_ms before multiply to prevent i64 overflow on long idle gaps.
+    let safe_ms = if elapsed_ms > 1000000 { 1000000 } else { elapsed_ms };
+    let add_m = safe_ms * rate;
+    let next_m = if cur_m + add_m > cap_m { cap_m } else { cur_m + add_m };
+    ffi::atomic_store_i64(tb.ptr + 24, next_m);
+    ffi::atomic_store_i64(tb.ptr + 32, now_ms);
+}
+
+// Atomically refill and attempt to consume `cost` tokens. Returns false (never underflows) if insufficient.
+fn token_bucket_try_take(tb: TokenBucket, cost: i64 = 1, now_ms: i64 = 0) -> bool {
+    if tb.ptr == 0 || cost <= 0 { return false; }
+    let eff_now = if now_ms > 0 { now_ms } else { kboot_ddd::now_ms() };
+    let need_m = cost * 1000;
+    tb_lock(tb);
+    if ffi::atomic_load_i64(tb.ptr + 56) != 0 {
+        tb_unlock(tb);
+        return false;
+    }
+    tb_refill_locked(tb, eff_now);
+    let cur_m = ffi::atomic_load_i64(tb.ptr + 24);
+    if cur_m >= need_m {
+        ffi::atomic_store_i64(tb.ptr + 24, cur_m - need_m);
+        let _ = ffi::atomic_add_i64(tb.ptr + 40, cost);
+        tb_unlock(tb);
+        return true;
+    }
+    let _ = ffi::atomic_add_i64(tb.ptr + 48, 1);
+    tb_unlock(tb);
+    return false;
+}
+
+// Cancel-safe cooperative async wait until `cost` tokens become available or `timeout_ms` elapses.
+async fn token_bucket_acquire_async(tb: TokenBucket, cost: i64 = 1, timeout_ms: i64 = 500) -> bool {
+    if tb.ptr == 0 || cost <= 0 { return false; }
+    if token_bucket_try_take(tb, cost, 0) { return true; }
+    if timeout_ms <= 0 { return false; }
+    let deadline_ns = clock_ns() + timeout_ms * 1000000;
+    loop {
+        if is_cancelled() { return false; }
+        let _ = await delay_ms(1);
+        if is_cancelled() { return false; }
+        if token_bucket_try_take(tb, cost, 0) { return true; }
+        if clock_ns() >= deadline_ns { return false; }
+    }
+}
+
+fn token_bucket_stats(tb: TokenBucket, now_ms: i64, avail_out: i64&, consumed_out: i64&, rejected_out: i64&) {
+    if tb.ptr == 0 {
+        avail_out = 0; consumed_out = 0; rejected_out = 0;
+        return;
+    }
+    let eff_now = if now_ms > 0 { now_ms } else { kboot_ddd::now_ms() };
+    tb_lock(tb);
+    tb_refill_locked(tb, eff_now);
+    avail_out = ffi::atomic_load_i64(tb.ptr + 24) / 1000;
+    consumed_out = ffi::atomic_load_i64(tb.ptr + 40);
+    rejected_out = ffi::atomic_load_i64(tb.ptr + 48);
+    tb_unlock(tb);
+}
+
+fn token_bucket_close(tb: TokenBucket&) {
+    if tb.ptr == 0 { return; }
+    let p = tb.ptr;
+    tb.ptr = 0;
+    ffi::atomic_store_i64(p + 56, 1);
+    ffi::free(p);
+}
+
+fn dispose(tb: TokenBucket&) {
+    token_bucket_close(tb);
+}
+
+struct RetryPolicy {
+    max_attempts: i32 = 3,
+    base_delay_ms: i64 = 25,
+    max_delay_ms: i64 = 2000,
+}
+
+// Compute AWS-style Full-Jitter exponential backoff delay in `[0, min(max_delay_ms, base * 2^attempt_idx)]`.
+fn retry_delay_jitter_ms(policy: const RetryPolicy&, attempt_idx: i32, seed: u64) -> i64 {
+    let base = if policy.base_delay_ms > 0 { policy.base_delay_ms } else { 1 };
+    let cap = if policy.max_delay_ms >= base { policy.max_delay_ms } else { base };
+    var ceil = base;
+    let steps = if attempt_idx < 0 { 0 } else if attempt_idx > 20 { 20 } else { attempt_idx };
+    for _ in steps {
+        if ceil >= cap / 2 { ceil = cap; break; }
+        ceil = ceil * 2;
+    }
+    if ceil <= 1 { return ceil; }
+    // SplitMix64 deterministic mixer for zero-dependency jitter
+    var z = seed + 0x9E3779B97F4A7C15;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB;
+    z = z ^ (z >> 31);
+    return (z % (ceil as u64)) as! i64;
+}

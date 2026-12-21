@@ -454,5 +454,33 @@ fn main() {
 
     assert(run_async_mesh_resilience_tests().join());
 
+    // Atomic TokenBucket rate limiter (burst cap, monotonic refill, conservation) + Full-Jitter RetryPolicy
+    {
+        using var tb = kboot_mesh::token_bucket_open(3, 10, 1000);
+        // Burst up to capacity 3 succeeds; 4th rejected without underflow
+        assert(kboot_mesh::token_bucket_try_take(tb, 1, 1000));
+        assert(kboot_mesh::token_bucket_try_take(tb, 2, 1000));
+        assert(!kboot_mesh::token_bucket_try_take(tb, 1, 1000));
+        // Backward clock tick MUST NOT mint tokens
+        assert(!kboot_mesh::token_bucket_try_take(tb, 1, 500));
+        // +200ms at 10 tok/s refills exactly 2 tokens
+        assert(kboot_mesh::token_bucket_try_take(tb, 2, 1200));
+        assert(!kboot_mesh::token_bucket_try_take(tb, 1, 1200));
+        // Long idle (+10s) caps strictly at capacity=3 (no overflow)
+        var avail: i64 = 0; var cons: i64 = 0; var rej: i64 = 0;
+        kboot_mesh::token_bucket_stats(tb, 11200, avail, cons, rej);
+        assert(avail == 3 && cons == 5 && rej == 3);
+        // Async acquire succeeds cleanly on live clock
+        using var tb_live = kboot_mesh::token_bucket_open(2, 200, 0);
+        assert(kboot_mesh::token_bucket_acquire_async(tb_live, 2, 50).join());
+        assert(kboot_mesh::token_bucket_acquire_async(tb_live, 1, 50).join());
+
+        let rp = kboot_mesh::RetryPolicy { max_attempts: 4, base_delay_ms: 20, max_delay_ms: 100 };
+        let d0 = kboot_mesh::retry_delay_jitter_ms(rp, 0, 12345);
+        let d2 = kboot_mesh::retry_delay_jitter_ms(rp, 2, 67890);
+        let d5 = kboot_mesh::retry_delay_jitter_ms(rp, 5, 99999);
+        assert(d0 >= 0 && d0 < 20 && d2 >= 0 && d2 < 80 && d5 >= 0 && d5 < 100);
+    }
+
     print("kboot_mesh tests passed");
 }
