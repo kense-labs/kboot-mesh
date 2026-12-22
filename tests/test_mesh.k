@@ -161,6 +161,15 @@ async fn run_async_mesh_resilience_tests() -> bool {
 }
 
 fn main() {
+    assert(kboot_mesh::endpoint_ipv4("10.88.0.1"));
+    assert(kboot_mesh::endpoint_ipv4("192.168.255.254"));
+    assert(!kboot_mesh::endpoint_ipv4("10.88.00.1"));
+    assert(!kboot_mesh::endpoint_ipv4("10.88.0.256"));
+    assert(!kboot_mesh::endpoint_ipv4("10.88..1"));
+    assert(!kboot_mesh::endpoint_ipv4("10.88.0.1."));
+    assert(!kboot_mesh::endpoint_ipv4("10.88.0.1:80"));
+    assert(!kboot_mesh::endpoint_ipv4("localhost"));
+
     var db, eopen = kboot_orm::db_open_sqlite(":memory:");
     assert(!kboot_ddd::is_err(eopen));
     defer kboot_orm::db_close(db);
